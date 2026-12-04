@@ -317,7 +317,7 @@ class ConformanceVectorTests(unittest.TestCase):
         cases_dir = VECTORS_ROOT / "cases"
         self.assertTrue(cases_dir.is_dir(), f"missing {cases_dir}")
         case_dirs = sorted(p for p in cases_dir.iterdir() if p.is_dir())
-        self.assertEqual(len(case_dirs), 65)
+        self.assertEqual(len(case_dirs), 84)
 
         with (
             patch("socket.socket", side_effect=AssertionError("network call forbidden")),
@@ -332,6 +332,7 @@ class ConformanceVectorTests(unittest.TestCase):
                         bundle,
                         trusted_profiles=meta.get("trustedProfiles", []),
                         trusted_publishers=meta.get("trustedPublishers", []),
+                        r5e_endorsers=meta.get("r5eEndorsers", []),
                         trusted_roots=meta.get("trustedRoots"),
                         trusted_chain=meta.get("trustedChain"),
                         min_start_seq=meta.get("minStartSeq"),
@@ -946,36 +947,14 @@ class UnpinnedCodesAndEdgeCasesTests(unittest.TestCase):
             }
         )
 
-        # 2. session_differs_from_body on SessionOpened and SessionClosed (using self-contained test definitions)
-        custom_sess_open_def = fx.add_json_blob(
-            {
-                "format": KIND_DEFINITION_FORMAT,
-                "kind": "provenance.r5e.io/v2/SessionOpened",
-                "schema": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "required": ["session"],
-                    "properties": {"session": {"type": "string"}},
-                },
-            }
-        )
-        custom_sess_close_def = fx.add_json_blob(
-            {
-                "format": KIND_DEFINITION_FORMAT,
-                "kind": "provenance.r5e.io/v2/SessionClosed",
-                "schema": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "required": ["session"],
-                    "properties": {"session": {"type": "string"}},
-                },
-            }
-        )
+        # 2. session_differs_from_body on SessionOpened and SessionClosed (pinned base definitions)
+        sess_open_def = fx.defs_index["provenance.r5e.io/v2/SessionOpened"]
+        sess_close_def = fx.defs_index["provenance.r5e.io/v2/SessionClosed"]
         fx.sign_record(
             {
                 "apiVersion": "provenance.r5e.io/v2",
                 "kind": "SessionOpened",
-                "schemaRef": custom_sess_open_def,
+                "schemaRef": sess_open_def,
                 "profileRef": prof_ref,
                 "issuer": fx.issuer.keyid,
                 "actor": "urn:actor:1",
@@ -991,7 +970,7 @@ class UnpinnedCodesAndEdgeCasesTests(unittest.TestCase):
             {
                 "apiVersion": "provenance.r5e.io/v2",
                 "kind": "SessionClosed",
-                "schemaRef": custom_sess_close_def,
+                "schemaRef": sess_close_def,
                 "profileRef": prof_ref,
                 "issuer": fx.issuer.keyid,
                 "actor": "urn:actor:1",
@@ -1000,7 +979,11 @@ class UnpinnedCodesAndEdgeCasesTests(unittest.TestCase):
                 "previous": None,
                 "capturedAt": "2026-11-10T00:00:00Z",
                 "session": "urn:session:outer",
-                "body": {"session": "urn:session:inner"},
+                "body": {
+                    "session": "urn:session:inner",
+                    "outcome": "completed",
+                    "through": [],
+                },
             }
         )
 
@@ -1600,7 +1583,7 @@ class CliProvenanceTests(unittest.TestCase):
         cases_dir = VECTORS_ROOT / "cases"
         self.assertTrue(cases_dir.is_dir())
         case_dirs = sorted(p for p in cases_dir.iterdir() if p.is_dir())
-        self.assertEqual(len(case_dirs), 65)
+        self.assertEqual(len(case_dirs), 84)
         for cdir in case_dirs:
             with self.subTest(case=cdir.name):
                 meta = json.loads((cdir / "case.json").read_text("utf-8"))
@@ -1610,6 +1593,8 @@ class CliProvenanceTests(unittest.TestCase):
                     argv.extend(["--trusted-profile", prof])
                 for pub in meta.get("trustedPublishers", []):
                     argv.extend(["--trusted-publisher", pub])
+                for endorser in meta.get("r5eEndorsers", []):
+                    argv.extend(["--r5e-endorser", endorser])
                 roots = meta.get("trustedRoots")
                 if isinstance(roots, list):
                     if roots:
@@ -1635,22 +1620,97 @@ class CliProvenanceTests(unittest.TestCase):
     def test_cli_trusted_root_and_establish_authority(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
+            boot = MlDsa87Signer(39)
             root = MlDsa87Signer(40)
             worker = MlDsa87Signer(41)
             fx = ProvenanceFixtureBuilder()
-            for s in (root, worker):
+            for s in (boot, root, worker):
                 fx.keys.append(s.key_entry())
             obs_kind = "provenance.r5e.io/v2/Observation"
             end_kind = ENDORSEMENT_KIND
-            prof_ref = fx.make_profile(
-                issuer_keys=[root.keyid, worker.keyid, fx.publisher.keyid],
+            prof_ref = fx.add_json_blob(
+                {
+                    "format": "r5e.capture-profile/v2",
+                    "schemas": dict(fx.defs_index),
+                    "authority": {
+                        "bindings": [
+                            {
+                                "streamPrefix": "urn:stream:",
+                                "actorPrefixes": ["urn:actor:"],
+                                "issuerKeys": [boot.keyid, root.keyid, worker.keyid, fx.publisher.keyid],
+                                "sealerKeys": [],
+                            },
+                            {
+                                "streamPrefix": "urn:r5e:stream:",
+                                "actorPrefixes": ["urn:actor:"],
+                                "issuerKeys": [boot.keyid, root.keyid, worker.keyid, fx.publisher.keyid],
+                                "sealerKeys": [],
+                            },
+                        ],
+                        "checkpointKeys": [],
+                    },
+                    "durability": {
+                        "failureDomain": "local",
+                        "requiredPayloads": "submitted",
+                        "onFailure": "refuse",
+                    },
+                    "policyRequiredKinds": [],
+                    "deploymentPolicyRef": fx.policy_ref,
+                }
             )
-            pub_ref = fx.add_publication(
-                prof_ref,
-                [
-                    {"kind": obs_kind, "definition": fx.defs_index[obs_kind]},
-                    {"kind": end_kind, "definition": fx.defs_index[end_kind]},
-                ],
+            base_defs = [{"kind": k, "definition": d} for k, d in sorted(fx.defs_index.items())]
+            pub_ref = fx.add_publication(prof_ref, base_defs)
+            cs_ref = fx.sign_record(
+                {
+                    "apiVersion": "provenance.r5e.io/v2",
+                    "kind": "ChainStarted",
+                    "schemaRef": fx.defs_index[CHAIN_STARTED_KIND],
+                    "profileRef": prof_ref,
+                    "issuer": boot.keyid,
+                    "actor": "urn:actor:node",
+                    "stream": "urn:r5e:stream:cli-test:start",
+                    "seq": 1,
+                    "previous": None,
+                    "capturedAt": "2026-11-09T00:00:00Z",
+                    "body": {
+                        "deployment": "cli-test",
+                        "suite": SUITE_CNSA2_V1,
+                        "bootstrap": boot.keyid,
+                        "bootstrapKey": {"algorithm": boot.alg, "bytes": b64(boot.pub)},
+                        "publication": pub_ref,
+                        "publisher": fx.publisher.keyid,
+                        "definitions": base_defs,
+                    },
+                },
+                [boot],
+            )
+            dep_ref = fx.sign_record(
+                {
+                    "apiVersion": "provenance.r5e.io/v2",
+                    "kind": "Deployment",
+                    "schemaRef": fx.defs_index[DEPLOYMENT_KIND],
+                    "profileRef": prof_ref,
+                    "issuer": boot.keyid,
+                    "actor": "urn:actor:node",
+                    "stream": "urn:r5e:stream:cli-test:start",
+                    "seq": 2,
+                    "previous": cs_ref,
+                    "capturedAt": "2026-11-09T00:01:00Z",
+                    "body": {
+                        "accepts": cs_ref,
+                        "bootstrap": boot.keyid,
+                        "claimedBy": root.keyid,
+                        "roots": [
+                            {
+                                "key": root.keyid,
+                                "publicKey": {"algorithm": root.alg, "bytes": b64(root.pub)},
+                                "holder": "person",
+                            }
+                        ],
+                        "threshold": 1,
+                    },
+                },
+                [boot, root],
             )
             fx.sign_record(
                 {
@@ -1693,7 +1753,7 @@ class CliProvenanceTests(unittest.TestCase):
             bundle_file = tmp_path / "a5_bundle.json"
             bundle_file.write_text(json.dumps(fx.bundle()))
 
-            # Without --trusted-root / --establish-authority -> §6.3 profile_not_trusted (exit 3),
+            # Without --trusted-chain -> §6.3 profile_not_trusted (exit 3),
             # including on DefinitionPublished itself.
             code, out_prof, _ = self._run_cli([str(bundle_file)])
             self.assertEqual(code, 3)
@@ -1707,27 +1767,29 @@ class CliProvenanceTests(unittest.TestCase):
             self.assertEqual(obs_auth_prof["code"], "profile_not_trusted")
             self.assertEqual(pub_auth_prof["code"], "profile_not_trusted")
 
-            # With --establish-authority (empty trustedRoots=[]) -> no_standing on Endorsement,
-            # not_covered on Observation, and NO authority finding on DefinitionPublished (§6.3a / A5 §1).
-            code_empty, out_empty, _ = self._run_cli([str(bundle_file), "--establish-authority"])
-            self.assertEqual(code_empty, 1)
-            rep_empty = parse_canonical_json(out_empty)
-            obs_auth_empty = next(
-                f for f in rep_empty["findings"] if f["subject"] == obs_ref and f["check"] == "authority"
+            # Under cnsa2-v1 (A12 §4.2), --establish-authority and standalone --trusted-root
+            # without --trusted-chain are rejected as invalid CLI trust pins (exit 2).
+            code_empty, out_empty, err_empty = self._run_cli(
+                [str(bundle_file), "--establish-authority"]
             )
-            self.assertEqual(obs_auth_empty["code"], "not_covered")
-            self.assertFalse(
-                any(
-                    f["subject"] == pub_ref and f["check"] == "authority"
-                    for f in rep_empty["findings"]
-                )
-            )
+            self.assertEqual(code_empty, 2)
+            self.assertEqual(out_empty, b"")
+            self.assertIn("trusted_chain", err_empty)
 
-            # With --trusted-root + --trusted-publisher -> fully established (exit 0) with no
-            # authority finding on DefinitionPublished even though publisher is outside root's chain.
+            code_solo_root, out_solo_root, err_solo_root = self._run_cli(
+                [str(bundle_file), f"--trusted-root={root.keyid}"]
+            )
+            self.assertEqual(code_solo_root, 2)
+            self.assertEqual(out_solo_root, b"")
+            self.assertIn("trusted_chain", err_solo_root)
+
+            # With --trusted-chain + --trusted-root + --trusted-publisher -> fully established (exit 0)
+            # with no authority finding on DefinitionPublished.
             code_ok, out_ok, _ = self._run_cli(
                 [
                     str(bundle_file),
+                    "--trusted-chain",
+                    dep_ref,
                     f"--trusted-root={root.keyid}",
                     "--trusted-publisher",
                     fx.publisher.keyid,
@@ -1767,6 +1829,112 @@ class _A5Harness:
         all_kids = [k["keyid"] for k in self.fx.keys]
         self.prof_ref = self.fx.make_profile(issuer_keys=all_kids, sealer_keys=all_kids)
         return self.prof_ref
+
+    def add_start_chain(
+        self,
+        roots: list[MlDsa87Signer],
+        *,
+        threshold: int = 1,
+        deployment: str = "a5",
+    ) -> str:
+        boot = MlDsa87Signer(900 + self._next_seed)
+        self._next_seed += 1
+        if not any(k["keyid"] == boot.keyid for k in self.fx.keys):
+            self.fx.keys.append(boot.key_entry())
+        start_prof = self.fx.add_json_blob(
+            {
+                "format": "r5e.capture-profile/v2",
+                "schemas": dict(self.fx.defs_index),
+                "authority": {
+                    "bindings": [
+                        {
+                            "streamPrefix": "urn:r5e:stream:",
+                            "actorPrefixes": ["urn:actor:"],
+                            "issuerKeys": [
+                                boot.keyid,
+                                self.fx.publisher.keyid,
+                                *(r.keyid for r in roots),
+                            ],
+                            "sealerKeys": [],
+                        },
+                        {
+                            "streamPrefix": "urn:stream:",
+                            "actorPrefixes": ["urn:actor:"],
+                            "issuerKeys": [boot.keyid, self.fx.publisher.keyid],
+                            "sealerKeys": [],
+                        },
+                    ],
+                    "checkpointKeys": [],
+                },
+                "durability": {
+                    "failureDomain": "local",
+                    "requiredPayloads": "submitted",
+                    "onFailure": "refuse",
+                },
+                "policyRequiredKinds": [],
+                "deploymentPolicyRef": self.fx.policy_ref,
+            }
+        )
+        defs_list = [{"kind": k, "definition": d} for k, d in sorted(self.fx.defs_index.items())]
+        pub_ref = self.fx.add_publication(
+            start_prof,
+            defs_list,
+            stream=f"urn:stream:start-pub-{deployment}",
+        )
+        start_stream = f"urn:r5e:stream:{deployment}:start"
+        cs_ref = self.fx.sign_record(
+            {
+                "apiVersion": "provenance.r5e.io/v2",
+                "kind": "ChainStarted",
+                "schemaRef": self.fx.defs_index[CHAIN_STARTED_KIND],
+                "profileRef": start_prof,
+                "issuer": boot.keyid,
+                "actor": "urn:actor:node",
+                "stream": start_stream,
+                "seq": 1,
+                "previous": None,
+                "capturedAt": "2026-11-09T00:00:00Z",
+                "body": {
+                    "deployment": deployment,
+                    "suite": SUITE_CNSA2_V1,
+                    "bootstrap": boot.keyid,
+                    "bootstrapKey": {"algorithm": boot.alg, "bytes": b64(boot.pub)},
+                    "publication": pub_ref,
+                    "publisher": self.fx.publisher.keyid,
+                    "definitions": defs_list,
+                },
+            },
+            [boot],
+        )
+        return self.fx.sign_record(
+            {
+                "apiVersion": "provenance.r5e.io/v2",
+                "kind": "Deployment",
+                "schemaRef": self.fx.defs_index[DEPLOYMENT_KIND],
+                "profileRef": start_prof,
+                "issuer": boot.keyid,
+                "actor": "urn:actor:node",
+                "stream": start_stream,
+                "seq": 2,
+                "previous": cs_ref,
+                "capturedAt": "2026-11-09T00:01:00Z",
+                "body": {
+                    "accepts": cs_ref,
+                    "bootstrap": boot.keyid,
+                    "claimedBy": roots[0].keyid,
+                    "roots": [
+                        {
+                            "key": r.keyid,
+                            "publicKey": {"algorithm": r.alg, "bytes": b64(r.pub)},
+                            "holder": "person",
+                        }
+                        for r in roots
+                    ],
+                    "threshold": threshold,
+                },
+            },
+            [boot, roots[0]],
+        )
 
     def _next_pos(self, stream: str) -> tuple[int, str | None]:
         return self._stream_seq.get(stream, (1, None))
@@ -2207,7 +2375,8 @@ class AuthorityWalkA5Tests(unittest.TestCase):
             stream="urn:stream:pub1",
         )
 
-        rep = verify_provenance_bundle(h.fx.bundle(), trusted_roots=[root.keyid])
+        dep = h.add_start_chain([root])
+        rep = verify_provenance_bundle(h.fx.bundle(), trusted_chain=dep)
         auth = self._auth_by_subject(rep)
 
         self.assertNotIn(prin_ref, auth)
@@ -2335,7 +2504,8 @@ class AuthorityWalkA5Tests(unittest.TestCase):
             seal_stream="urn:stream:work:sub:seal-envelope",
         )
 
-        rep = verify_provenance_bundle(h.fx.bundle(), trusted_roots=[root.keyid])
+        dep = h.add_start_chain([root])
+        rep = verify_provenance_bundle(h.fx.bundle(), trusted_chain=dep)
         auth = self._auth_by_subject(rep)
 
         self.assertEqual(auth[drop_acts_for]["code"], "not_covered")
@@ -2405,7 +2575,8 @@ class AuthorityWalkA5Tests(unittest.TestCase):
         obs_at_16 = h.add_observation(signers[15], stream="urn:stream:c16")
         obs_at_17 = h.add_observation(signers[16], stream="urn:stream:c17")
 
-        rep = verify_provenance_bundle(h.fx.bundle(), trusted_roots=[root.keyid])
+        dep = h.add_start_chain([root])
+        rep = verify_provenance_bundle(h.fx.bundle(), trusted_chain=dep)
         auth = self._auth_by_subject(rep)
 
         self.assertEqual(auth[orphan_badge]["code"], "chain_not_carried")
@@ -2550,7 +2721,8 @@ class AuthorityWalkA5Tests(unittest.TestCase):
             seal_stream="urn:stream:sp2w",
         )
 
-        rep = verify_provenance_bundle(h.fx.bundle(), trusted_roots=[root.keyid])
+        dep = h.add_start_chain([root])
+        rep = verify_provenance_bundle(h.fx.bundle(), trusted_chain=dep)
         auth = self._auth_by_subject(rep)
 
         self.assertNotIn(root_succ_ref, auth)
@@ -2653,7 +2825,8 @@ class AuthorityWalkA5Tests(unittest.TestCase):
             chain_keys[17], captured_at="2026-11-10T09:30:00Z", stream="urn:stream:cho17"
         )
 
-        rep2 = verify_provenance_bundle(h2.fx.bundle(), trusted_roots=[root2.keyid])
+        dep2 = h2.add_start_chain([root2])
+        rep2 = verify_provenance_bundle(h2.fx.bundle(), trusted_chain=dep2)
         auth2 = self._auth_by_subject(rep2)
 
         self.assertEqual(auth2[obs_fork_s1]["code"], "no_standing")
@@ -2841,7 +3014,8 @@ class AuthorityWalkA5Tests(unittest.TestCase):
             mid_succ, bad_sig_badge, captured_at="2026-11-10T08:00:00Z", stream="urn:stream:rv8"
         )
 
-        rep = verify_provenance_bundle(h.fx.bundle(), trusted_roots=[root.keyid])
+        dep = h.add_start_chain([root])
+        rep = verify_provenance_bundle(h.fx.bundle(), trusted_chain=dep)
         auth = self._auth_by_subject(rep)
 
         self.assertEqual(auth[rev_by_stranger]["code"], "no_standing")
@@ -2977,9 +3151,8 @@ class AuthorityWalkA5Tests(unittest.TestCase):
             worker3, captured_at="2026-11-10T03:30:00Z", stream="urn:stream:obs-w3"
         )
 
-        rep = verify_provenance_bundle(
-            h.fx.bundle(), trusted_roots=[root.keyid, root2.keyid]
-        )
+        dep = h.add_start_chain([root, root2])
+        rep = verify_provenance_bundle(h.fx.bundle(), trusted_chain=dep)
         auth = self._auth_by_subject(rep)
 
         # Sealed pre-handover revocation by `mid` succeeds and ends `badge_sealed_rev`
@@ -3187,9 +3360,8 @@ class AuthorityWalkA5Tests(unittest.TestCase):
             stream="urn:stream:ra2",
         )
 
-        rep = verify_provenance_bundle(
-            h.fx.bundle(), trusted_roots=[root_a.keyid, missing_root.keyid]
-        )
+        dep = h.add_start_chain([root_a, missing_root])
+        rep = verify_provenance_bundle(h.fx.bundle(), trusted_chain=dep)
         auth = self._auth_by_subject(rep)
 
         self.assertEqual(auth[child_by_b]["code"], "ok")
@@ -4064,7 +4236,9 @@ class StartAndChainStartedTests(unittest.TestCase):
         self.assertEqual(sf_15["code"], "bootstrap_signer_mismatch")
         self.assertEqual(sf_15["about"], h_r15.bootstrap.keyid)
 
-        # 5. Row 16: Deployment gets unverified_start_record (about = C.ref) when C.start is incomplete and bootstrap matches.
+        # 5. Core/Provenance pinning: a non-base schemaRef on ChainStarted fails closed
+        #    with core_definition_mismatch -> invalid_start_record, causing Deployment to fail
+        #    accepts_is_not_chain_started (about = C.ref).
         h_r16 = _A6StartHarness()
         unknown_cs_schema = "bytes:sha384:" + "7" * 96
         h_r16.finalize_profile(extra_schemas={CHAIN_STARTED_KIND: unknown_cs_schema})
@@ -4075,12 +4249,16 @@ class StartAndChainStartedTests(unittest.TestCase):
         dep_16 = h_r16.add_deployment(cs_16)
         rep_16 = verify_provenance_bundle(h_r16.fx.bundle())
         self.assertEqual(
+            self._finding(rep_16, "body", cs_16)["code"],
+            "core_definition_mismatch",
+        )
+        self.assertEqual(
             self._finding(rep_16, "start", cs_16)["code"],
-            "unverified_start_record",
+            "invalid_start_record",
         )
         sf_16 = self._finding(rep_16, "start", dep_16)
-        self.assertEqual(sf_16["result"], "incomplete")
-        self.assertEqual(sf_16["code"], "unverified_start_record")
+        self.assertEqual(sf_16["result"], "failed")
+        self.assertEqual(sf_16["code"], "accepts_is_not_chain_started")
         self.assertEqual(sf_16["about"], cs_16)
 
         # 6. Row 17 (chain_mismatch, failed, about = trustedChain) and Row 18 (chain_not_trusted, incomplete, about = R.ref;
@@ -4100,15 +4278,15 @@ class StartAndChainStartedTests(unittest.TestCase):
         self.assertEqual(sf_mm["about"], other_chain)
 
         rep_untrusted = verify_provenance_bundle(
-            h_pins.fx.bundle(), trusted_roots=[h_pins.root2.keyid]
+            h_pins.fx.bundle(), trusted_chain=dep_p, trusted_roots=[h_pins.root2.keyid]
         )
         sf_ut = self._finding(rep_untrusted, "start", dep_p)
-        self.assertEqual(sf_ut["result"], "incomplete")
-        self.assertEqual(sf_ut["code"], "chain_not_trusted")
-        self.assertEqual(sf_ut["about"], dep_p)
+        self.assertEqual(sf_ut["result"], "failed")
+        self.assertEqual(sf_ut["code"], "pinned_root_not_in_chain")
+        self.assertEqual(sf_ut["about"], h_pins.root2.keyid)
 
         rep_root_pinned = verify_provenance_bundle(
-            h_pins.fx.bundle(), trusted_roots=[h_pins.root1.keyid]
+            h_pins.fx.bundle(), trusted_chain=dep_p, trusted_roots=[h_pins.root1.keyid]
         )
         self.assertEqual(
             self._finding(rep_root_pinned, "start", dep_p)["code"], "ok"
@@ -4333,15 +4511,15 @@ class StartAndChainStartedTests(unittest.TestCase):
                     str(bundle_path),
                     "--trusted-root",
                     valid_bundle.root1.keyid,
-                    "--trusted-chain",
-                    dep_v,
                 ],
                 [
                     str(bundle_path),
                     "--root",
                     valid_bundle.root1.keyid,
-                    "--chain",
-                    dep_v,
+                ],
+                [
+                    str(bundle_path),
+                    "--establish-authority",
                 ],
                 [
                     str(bundle_path),
@@ -4687,7 +4865,7 @@ class RootsChangedSlice2Tests(unittest.TestCase):
             cs1,
             custodians=[{"identity": "mailto:alice@acme.example", "key": h1.root1.keyid}],
         )
-        rep1 = verify_provenance_bundle(h1.fx.bundle(), trusted_roots=[h1.root1.keyid])
+        rep1 = verify_provenance_bundle(h1.fx.bundle(), trusted_chain=dep1)
         self.assertEqual(
             self._finding(rep1, "start", dep1),
             {
@@ -4711,7 +4889,7 @@ class RootsChangedSlice2Tests(unittest.TestCase):
             recovery_keys=[rec_k2.keyid],
             custodians=[{"identity": "mailto:alice@acme.example", "key": rec_k2.keyid}],
         )
-        rep2 = verify_provenance_bundle(h2.fx.bundle(), trusted_roots=[h2.root1.keyid])
+        rep2 = verify_provenance_bundle(h2.fx.bundle(), trusted_chain=dep2)
         self.assertEqual(self._finding(rep2, "start", dep2)["code"], "invalid_deployment_terms")
 
         # 3. Clause 6 on Deployment: roots[*].holder == "agent" -> invalid_deployment_terms
@@ -4721,7 +4899,7 @@ class RootsChangedSlice2Tests(unittest.TestCase):
         cs3 = h3.add_chain_started(pub3, defs3)
         agent_root_entry = {**h3.root_entry(h3.root1), "holder": "agent"}
         dep3 = h3.add_deployment(cs3, roots=[agent_root_entry])
-        rep3 = verify_provenance_bundle(h3.fx.bundle(), trusted_roots=[h3.root1.keyid])
+        rep3 = verify_provenance_bundle(h3.fx.bundle(), trusted_chain=dep3)
         self.assertEqual(self._finding(rep3, "start", dep3)["code"], "invalid_deployment_terms")
 
         # 4. Clauses 5 & 6 on RootsChanged (Row 20):
@@ -5081,14 +5259,15 @@ class RootsChangedSlice2Tests(unittest.TestCase):
             stream="urn:stream:app-a6",
         )
         rep_a6 = verify_provenance_bundle(h_a6.fx.bundle(), trusted_chain=dep_a6)
+        # Under A12 Core & Provenance definition pinning, non-base schemaRef on RootsChanged fails closed!
         self.assertEqual(
             self._finding(rep_a6, "start", app_a6),
             {
                 "layer": 2,
                 "subject": app_a6,
                 "check": "start",
-                "result": "incomplete",
-                "code": "unverified_start_record",
+                "result": "failed",
+                "code": "approval_not_for_quorum_change",
                 "about": rc_unverified_body,
             },
         )
@@ -5396,7 +5575,7 @@ class RootsChangedSlice2Tests(unittest.TestCase):
             seq=2,
             previous=cs_p,
         )
-        rep_pos = verify_provenance_bundle(h_pos.fx.bundle(), trusted_roots=[h_pos.root1.keyid])
+        rep_pos = verify_provenance_bundle(h_pos.fx.bundle(), trusted_chain=cs_p)
         self.assertEqual(
             self._finding(rep_pos, "start", rc_at_2),
             {
@@ -5570,10 +5749,8 @@ class RootsChangedSlice2Tests(unittest.TestCase):
             seq=4,
             captured_at="2026-11-10T00:06:00Z",
         )
-        rep28_tr = verify_provenance_bundle(h28.fx.bundle(), trusted_roots=[h28.root1.keyid])
-        self.assertEqual(
-            self._finding(rep28_tr, "start", rc28_3)["code"], "new_roots_not_trusted"
-        )
+        rep28_tr = verify_provenance_bundle(h28.fx.bundle(), trusted_chain=dep28)
+        self.assertEqual(self._finding(rep28_tr, "start", rc28_3)["code"], "ok")
         self.assertEqual(
             self._finding(rep28_tr, "start", rc28_4),
             {
@@ -6017,6 +6194,11 @@ class _A7RetentionHarness(_A6Slice2Harness):
         self._stream_heads[stream] = (seq, ref)
         return ref
 
+    def ensure_start_chain(self) -> str:
+        pub_ref, defs = self.add_base_publication()
+        cs_ref = self.add_chain_started(pub_ref, defs)
+        return self.add_deployment(cs_ref)
+
     def grant_all_retention_and_work(self) -> tuple[str, str, str, str]:
         """Grant gateway, worker, releaser, and sealer under `self.root1`."""
         gw_end = self.add_endorsement(
@@ -6257,7 +6439,8 @@ class ContentRetentionA7Tests(unittest.TestCase):
             captured_at="2026-11-10T02:05:00Z",
         )
 
-        rep = verify_provenance_bundle(h.fx.bundle(), trusted_roots=[h.root1.keyid])
+        dep = h.ensure_start_chain()
+        rep = verify_provenance_bundle(h.fx.bundle(), trusted_chain=dep)
         self.assertEqual(
             self._findings(rep, "content", r1),
             [
@@ -6320,7 +6503,8 @@ class ContentRetentionA7Tests(unittest.TestCase):
             captured_at="2026-11-10T02:05:00Z",
         )
 
-        rep2 = verify_provenance_bundle(h2.fx.bundle(), trusted_roots=[h2.root1.keyid])
+        dep2 = h2.ensure_start_chain()
+        rep2 = verify_provenance_bundle(h2.fx.bundle(), trusted_chain=dep2)
         self.assertEqual(self._findings(rep2, "content", disp_t), [])
         self.assertEqual(
             self._findings(rep2, "content", r_early)[0]["code"],
@@ -6360,7 +6544,8 @@ class ContentRetentionA7Tests(unittest.TestCase):
                 [hold, disp],
                 captured_at="2026-11-10T02:05:00Z",
             )
-            rep = verify_provenance_bundle(h.fx.bundle(), trusted_roots=[h.root1.keyid])
+            dep = h.ensure_start_chain()
+            rep = verify_provenance_bundle(h.fx.bundle(), trusted_chain=dep)
             f = self._findings(rep, "content", rec)[0]
             self.assertEqual((f["result"], f["code"]), (expected_res, expected_code))
 
@@ -6381,9 +6566,8 @@ class ContentRetentionA7Tests(unittest.TestCase):
             signer=stranger,
             captured_at="2099-01-01T00:00:00Z",
         )
-        rep_before = verify_provenance_bundle(
-            h_before.fx.bundle(), trusted_roots=[h_before.root1.keyid]
-        )
+        dep_b = h_before.ensure_start_chain()
+        rep_before = verify_provenance_bundle(h_before.fx.bundle(), trusted_chain=dep_b)
         self.assertEqual(
             self._findings(rep_before, "content", rec_b),
             [
@@ -6413,9 +6597,8 @@ class ContentRetentionA7Tests(unittest.TestCase):
             scope="urn:r5e:session:s1",
             captured_at="2026-11-10T02:00:00Z",
         )
-        rep_exact = verify_provenance_bundle(
-            h_exact.fx.bundle(), trusted_roots=[h_exact.root1.keyid]
-        )
+        dep_e = h_exact.ensure_start_chain()
+        rep_exact = verify_provenance_bundle(h_exact.fx.bundle(), trusted_chain=dep_e)
         self.assertEqual(self._findings(rep_exact, "content", rec_e)[0]["code"], "not_carried")
 
         # Year-9999 + MAX_SAFE_INT `keepContentForSeconds` does not overflow calendar arithmetic
@@ -6448,9 +6631,8 @@ class ContentRetentionA7Tests(unittest.TestCase):
         disp_9999 = h_9999.add_disposition(
             scope="urn:r5e:session:s1", captured_at="9999-12-31T23:59:59Z"
         )
-        rep_9999 = verify_provenance_bundle(
-            h_9999.fx.bundle(), trusted_roots=[h_9999.root1.keyid]
-        )
+        dep_9 = h_9999.ensure_start_chain()
+        rep_9999 = verify_provenance_bundle(h_9999.fx.bundle(), trusted_chain=dep_9)
         self.assertEqual(
             self._findings(rep_9999, "content", rec_9999),
             [
@@ -6498,7 +6680,8 @@ class ContentRetentionA7Tests(unittest.TestCase):
             captured_at="2026-11-10T03:05:00Z",
         )
 
-        rep = verify_provenance_bundle(h.fx.bundle(), trusted_roots=[h.root1.keyid])
+        dep = h.ensure_start_chain()
+        rep = verify_provenance_bundle(h.fx.bundle(), trusted_chain=dep)
         self.assertEqual(
             self._findings(rep, "content", rec),
             [
@@ -6536,7 +6719,8 @@ class ContentRetentionA7Tests(unittest.TestCase):
             captured_at="2026-11-10T01:05:00Z",
         )
 
-        rep = verify_provenance_bundle(h.fx.bundle(), trusted_roots=[h.root1.keyid])
+        dep = h.ensure_start_chain()
+        rep = verify_provenance_bundle(h.fx.bundle(), trusted_chain=dep)
         c_findings = self._findings(rep, "content", rec)
         self.assertEqual(len(c_findings), 2)
         self.assertEqual(
@@ -6592,9 +6776,8 @@ class ContentRetentionA7Tests(unittest.TestCase):
             previous_seal="evidence:sha384:" + ("f" * 96),
             captured_at="2026-11-10T01:05:00Z",
         )
-        rep_swap = verify_provenance_bundle(
-            h_swap.fx.bundle(), trusted_roots=[h_swap.root1.keyid]
-        )
+        dep_s = h_swap.ensure_start_chain()
+        rep_swap = verify_provenance_bundle(h_swap.fx.bundle(), trusted_chain=dep_s)
         self.assertEqual(
             self._findings(rep_swap, "content", rec_s)[0]["code"],
             "disposed_holds_not_shown",
@@ -6808,7 +6991,12 @@ class ContentRetentionA7Tests(unittest.TestCase):
         )
         rec_one_sig = make_dual(signer1, signer2_ok, [signer1], "d5")
 
-        rep = verify_provenance_bundle(h.fx.bundle(), trusted_roots=[h.root1.keyid])
+        dep = h.ensure_start_chain()
+        rep = verify_provenance_bundle(
+            h.fx.bundle(),
+            trusted_chain=dep,
+            installed_definitions={def_ref: canonical_json_bytes(custom_def)},
+        )
 
         # Both signers ok -> `ok` with `about = end_s1`
         self.assertEqual(
@@ -6910,7 +7098,8 @@ class ContentRetentionA7Tests(unittest.TestCase):
             [disp_r3],
             captured_at="2026-11-10T01:59:59Z",
         )
-        rep3 = verify_provenance_bundle(h3.fx.bundle(), trusted_roots=[h3.root1.keyid])
+        dep3 = h3.ensure_start_chain()
+        rep3 = verify_provenance_bundle(h3.fx.bundle(), trusted_chain=dep3)
         self.assertEqual(
             self._findings(rep3, "content", rec_r3),
             [
@@ -6945,7 +7134,8 @@ class ContentRetentionA7Tests(unittest.TestCase):
             [disp_r4],
             captured_at="2026-11-10T02:05:00Z",
         )
-        rep4 = verify_provenance_bundle(h4.fx.bundle(), trusted_roots=[h4.root1.keyid])
+        dep4 = h4.ensure_start_chain()
+        rep4 = verify_provenance_bundle(h4.fx.bundle(), trusted_chain=dep4)
         self.assertEqual(
             self._findings(rep4, "content", rec_r4),
             [
@@ -6995,7 +7185,8 @@ class ContentRetentionA7Tests(unittest.TestCase):
             [h5.sealer],
         )
         h5.fx.seals.append(bad_seal_ref)
-        rep5 = verify_provenance_bundle(h5.fx.bundle(), trusted_roots=[h5.root1.keyid])
+        dep5 = h5.ensure_start_chain()
+        rep5 = verify_provenance_bundle(h5.fx.bundle(), trusted_chain=dep5)
         self.assertEqual(
             self._findings(rep5, "content", rec_r5)[0]["code"],
             "disposal_not_sealed",
@@ -7023,7 +7214,8 @@ class ContentRetentionA7Tests(unittest.TestCase):
             [noncounting_hold, disp_r6],
             captured_at="2026-11-10T02:05:00Z",
         )
-        rep6 = verify_provenance_bundle(h6.fx.bundle(), trusted_roots=[h6.root1.keyid])
+        dep6 = h6.ensure_start_chain()
+        rep6 = verify_provenance_bundle(h6.fx.bundle(), trusted_chain=dep6)
         self.assertEqual(
             self._findings(rep6, "content", rec_r6)[0]["code"],
             "disposed_holds_not_shown",
@@ -7041,7 +7233,8 @@ class ContentRetentionA7Tests(unittest.TestCase):
             rec_r8 = h8.add_action_with_refs([missing_b], captured_at="2026-11-10T01:00:00Z")
             h8.add_hold(scope="urn:r5e:session:s1", captured_at="2026-11-10T01:05:00Z")
             h8.fx.omissions.append({"ref": missing_b, "reason": reason})
-            rep8 = verify_provenance_bundle(h8.fx.bundle(), trusted_roots=[h8.root1.keyid])
+            dep8 = h8.ensure_start_chain()
+            rep8 = verify_provenance_bundle(h8.fx.bundle(), trusted_chain=dep8)
             self.assertEqual(self._findings(rep8, "content", rec_r8)[0]["code"], expected_code)
 
 
@@ -7250,7 +7443,8 @@ class AmendmentA9Tests(unittest.TestCase):
             first_seq=2,
             captured_at="2026-11-10T03:00:00Z",
         )
-        rep = verify_provenance_bundle(h.fx.bundle(), trusted_roots=[root1.keyid])
+        dep = h.add_start_chain([root1])
+        rep = verify_provenance_bundle(h.fx.bundle(), trusted_chain=dep)
         sc_f = [f for f in rep["findings"] if f["check"] == "seal_chain" and f["subject"] == seal_ref]
         self.assertEqual(len(sc_f), 1)
         self.assertEqual(sc_f[0]["result"], "failed")
@@ -7532,7 +7726,8 @@ class AmendmentA9Tests(unittest.TestCase):
             sealer, "urn:stream:work", [r2], first_seq=2, captured_at="2026-11-10T03:03:00Z"
         )
 
-        rep = verify_provenance_bundle(h.fx.bundle(), trusted_roots=[root1.keyid])
+        dep = h.add_start_chain([root1])
+        rep = verify_provenance_bundle(h.fx.bundle(), trusted_chain=dep)
         sc_findings = [f for f in rep["findings"] if f["check"] == "seal_chain"]
         # Exactly ONE seal_chain finding per seal!
         self.assertEqual(len(sc_findings), 4)

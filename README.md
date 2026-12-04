@@ -15,7 +15,7 @@ The sole default cryptographic suite is **`r5e.suite/cnsa2-v1`**:
 
 ## Installation
 
-Requires Python 3.10 or newer and `cryptography>=43`:
+Requires Python 3.10 or newer. **`ml-dsa-87`** verification is pure-Python and uses only the Python standard library (`hashlib`, `hmac`); **`cryptography>=43`** is required for P-384 (**`es384`**) hardware-backed root stopgap signatures (and historical `--profile r5e-api` verification):
 
 ```sh
 python3 -m pip install --only-binary=:all: 'cryptography>=43'
@@ -36,14 +36,15 @@ recurse_verify [provenance] PATH_TO_BUNDLE.json \
   [--profile r5e-api] \
   [--trusted-profile bytes:sha384:...] \
   [--trusted-publisher key:...[=domain,...] | --publisher key:...[=domain,...]] \
-  [--trusted-root key:... | --root key:...] [--establish-authority] \
+  [--r5e-endorser key:...] \
   [--trusted-chain evidence:sha384:... | --chain evidence:sha384:...] [--min-start-seq N] \
+  [--trusted-root key:... | --root key:...] \
   [--definitions-dir PATH] \
   [--report FILE] \
   [--allow-incomplete]
 ```
 
-Default trust is empty: no root, chain, capture profile, or definition publisher is trusted unless explicitly supplied by the reader.
+Default trust is empty: no root, chain, capture profile, or definition publisher is trusted unless explicitly supplied by the reader. Core (`core.r5e.io/*`) and Provenance (`provenance.r5e.io/*`) definitions are always pinned to the active suite's built-in digests; non-base extension definitions are authenticated per reader via namespace-scoped `--trusted-publisher` or `--definitions-dir`, while separate cryptographic R5E endorsement claims are evaluated via `--r5e-endorser` and reported in top-level `definitions`. Under `r5e.suite/cnsa2-v1`, authority trust pins MUST include `--trusted-chain` (optionally combined with `--trusted-root` to additionally pin expected root key IDs in the chain's authenticated head root set); standalone `--trusted-root` without `--trusted-chain` is rejected with exit code `2`.
 
 The verifier writes the `r5e.provenance-verify-report/v2` report as canonical JSON and exits:
 - `0` when established (`failed == 0 && incomplete == 0`, or `failed == 0` with `--allow-incomplete`),

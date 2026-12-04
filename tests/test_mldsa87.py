@@ -231,6 +231,49 @@ class MlDsa87VerifierTests(unittest.TestCase):
         self.assertEqual(expected_pass, 6)
         self.assertEqual(expected_fail, 24)
 
+    def test_upstream_wycheproof_ml_dsa_87_verify_vectors(self) -> None:
+        """Verify all 42 verbatim upstream C2SP Wycheproof ML-DSA-87 verify vectors."""
+        wp_path = VECTORS_ROOT / "vectors" / "wycheproof-ml-dsa-87-verify.json"
+        self.assertTrue(wp_path.is_file(), f"missing {wp_path}")
+        doc = json.loads(wp_path.read_text("utf-8"))
+        self.assertEqual(
+            doc["provenance"]["commit"],
+            "20b256949ea8f21a11375619b1825027ca0668bd",
+        )
+        total = 0
+        expected_valid = 0
+        expected_invalid = 0
+        for group in doc["testGroups"]:
+            grp_pk = (
+                bytes.fromhex(group["publicKey"])
+                if isinstance(group.get("publicKey"), str)
+                else None
+            )
+            for tc in group["tests"]:
+                tc_id = tc["tcId"]
+                total += 1
+                expected = tc["result"] == "valid"
+                if expected:
+                    expected_valid += 1
+                else:
+                    expected_invalid += 1
+                with self.subTest(tcId=tc_id, expected=expected):
+                    pk = bytes.fromhex(tc["publicKey"]) if "publicKey" in tc else grp_pk
+                    assert pk is not None
+                    msg = bytes.fromhex(tc["msg"])
+                    sig = bytes.fromhex(tc["sig"])
+                    ctx = bytes.fromhex(tc.get("ctx", ""))
+                    actual = verify_mldsa87(pk, msg, sig, ctx)
+                    self.assertEqual(
+                        actual,
+                        expected,
+                        f"Wycheproof tcId={tc_id} ({tc.get('comment', '')})",
+                    )
+
+        self.assertEqual(total, 42)
+        self.assertEqual(expected_valid, 14)
+        self.assertEqual(expected_invalid, 28)
+
 
 if __name__ == "__main__":
     unittest.main()

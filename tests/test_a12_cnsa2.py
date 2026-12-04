@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import io
 import json
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -36,6 +38,7 @@ from r5e_verify.provenance import (
     ROOT_CHANGE_APPROVAL_KIND,
     ROOTS_CHANGED_KIND,
     SUITE_CNSA2_V1,
+    ProvenanceInputError,
     bytes_ref,
     canonical_json_bytes,
     compute_key_id,
@@ -43,6 +46,9 @@ from r5e_verify.provenance import (
     evidence_ref,
     is_admissible_public_key,
     merkle_root_for_events,
+    report_exit_code,
+    validate_body_against_schema,
+    validate_wire_schema,
     verify_merkle_inclusion,
     verify_provenance_bundle,
     verify_signature,
@@ -1135,6 +1141,596 @@ class A12RatifiedRulesTests(unittest.TestCase):
         self.assertEqual(len(cp_findings), 1)
         self.assertEqual(cp_findings[0]["code"], "cross_suite_membership_unchecked")
         self.assertEqual(cp_findings[0]["about"], f"chain:{old_chain}/{old_root}")
+
+    def test_dos_redos_definition_regex_is_linear_time(self) -> None:
+        self._require_sha384_bundled_defs()
+        pub = MlDsa87Signer(62)
+        worker = MlDsa87Signer(63)
+        evil_kind = "example.com/v1/EvilRegex"
+        evil_schema: dict[str, Any] = {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["val", "bag"],
+            "properties": {
+                "val": {"type": "string", "pattern": "^(a+)+$"},
+                "bag": {
+                    "type": "object",
+                    "keys": "^(a+)+$",
+                    "values": {"type": "string"},
+                },
+            },
+        }
+        evil_def: dict[str, Any] = {
+            "format": "r5e.kind-definition/v1",
+            "kind": evil_kind,
+            "description": "Regression test for ReDoS-prone nested quantifier patterns.",
+            "substrate": "event",
+            "naming": {"mode": "content"},
+            "signatures": 1,
+            "requiresAuthority": False,
+            "conformsTo": [],
+            "schema": evil_schema,
+        }
+        b = _Cnsa2Builder("redos-test")
+        b.defs_index[evil_kind] = b.add_json_blob(evil_def)
+        b.finalize_profile(issuer_keys=[pub.keyid, worker.keyid])
+        b.add_publication(pub)
+
+        # Attack input: would hang Python's backtracking `re` engine exponentially.
+        rec_attack_val = b.add_record(
+            kind_path=evil_kind,
+            signers=[worker],
+            stream="urn:r5e:stream:redos-test:work",
+            body={"val": "a" * 50 + "!", "bag": {"aaa": "ok"}},
+        )
+        rec_attack_key = b.add_record(
+            kind_path=evil_kind,
+            signers=[worker],
+            stream="urn:r5e:stream:redos-test:work",
+            body={"val": "aaaaa", "bag": {"a" * 50 + "!": "bad"}},
+        )
+        rec_valid = b.add_record(
+            kind_path=evil_kind,
+            signers=[worker],
+            stream="urn:r5e:stream:redos-test:work",
+            body={"val": "aaaaa", "bag": {"aaa": "ok"}},
+        )
+
+        # Direct tight timing check on the regex validation itself (< 10 ms!)
+        t0 = time.perf_counter()
+        self.assertFalse(
+            validate_body_against_schema(
+                {"val": "a" * 50 + "!", "bag": {"a" * 50 + "!": "x"}},
+                evil_schema,
+                [worker.keyid],
+            )
+        )
+        self.assertTrue(
+            validate_body_against_schema(
+                {"val": "aaaaa", "bag": {"aaa": "ok"}},
+                evil_schema,
+                [worker.keyid],
+            )
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertLess(elapsed_ms, 10.0, f"ReDoS validation took {elapsed_ms:.2f} ms")
+
+        rep = verify_provenance_bundle(
+            b.bundle(),
+            trusted_profiles=[b.profile_ref],
+            trusted_publishers=[f"{pub.keyid}=r5e.io", f"{pub.keyid}=example.com"],
+        )
+        self.assertEqual(
+            _find(rep, subject=rec_attack_val, check="body")["code"],
+            "body_does_not_match_definition",
+        )
+        self.assertEqual(
+            _find(rep, subject=rec_attack_key, check="body")["code"],
+            "body_does_not_match_definition",
+        )
+        self.assertEqual(_find(rep, subject=rec_valid, check="body")["result"], "ok")
+
+    def test_dos_unique_items_16000_is_linear_time(self) -> None:
+        items_distinct = [f"item-{i}" for i in range(16_000)]
+        items_dup_end = [*items_distinct, "item-0"]
+        def_schema = {
+            "type": "array",
+            "unique": True,
+            "items": {"type": "string"},
+        }
+        wire_schema = {
+            "type": "array",
+            "uniqueItems": True,
+            "items": {"type": "string"},
+        }
+
+        t0 = time.perf_counter()
+        self.assertTrue(validate_body_against_schema(items_distinct, def_schema, []))
+        self.assertFalse(validate_body_against_schema(items_dup_end, def_schema, []))
+        self.assertTrue(validate_wire_schema(items_distinct, wire_schema))
+        self.assertFalse(validate_wire_schema(items_dup_end, wire_schema))
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertLess(elapsed_ms, 200.0, f"16k unique checks took {elapsed_ms:.2f} ms")
+
+        # Verify JSON type distinction (true != 1, false != 0, dict key order invariant)
+        mixed_schema = {"type": "array", "unique": True}
+        self.assertTrue(
+            validate_body_against_schema([True, 1, False, 0, {"a": 1, "b": 2}], mixed_schema, [])
+        )
+        self.assertFalse(
+            validate_body_against_schema([{"a": 1, "b": 2}, {"b": 2, "a": 1}], mixed_schema, [])
+        )
+
+    def test_top_level_export_arrays_enforce_suite_hash_tag(self) -> None:
+        self._require_sha384_bundled_defs()
+        pub = MlDsa87Signer(64)
+        worker = MlDsa87Signer(65)
+        b = _Cnsa2Builder("top-arrays")
+        b.finalize_profile(issuer_keys=[pub.keyid, worker.keyid])
+        blob_ref = b.add_blob(b"ok")
+        b.add_record(
+            kind_path=OBS_KIND,
+            signers=[worker],
+            stream="urn:r5e:stream:top-arrays:obs",
+            body={"topic": "top.arrays", "contentRefs": [blob_ref]},
+        )
+        base_bundle = b.bundle()
+
+        sha256_ev = "evidence:sha256:" + ("a" * 64)
+        sha256_bytes = "bytes:sha256:" + ("b" * 64)
+        sha256_dig = "sha256:" + ("c" * 64)
+        sha256_kid = "key:ml-dsa-87:sha256:" + ("d" * 64)
+        sha384_ev = "evidence:sha384:" + ("e" * 96)
+        sha384_bytes = "bytes:sha384:" + ("f" * 96)
+
+        mutations: list[tuple[str, dict[str, Any]]] = []
+
+        m_seals = copy.deepcopy(base_bundle)
+        m_seals["seals"] = [sha256_ev]
+        mutations.append(("seals", m_seals))
+
+        m_cps = copy.deepcopy(base_bundle)
+        m_cps["checkpoints"] = [sha256_ev]
+        mutations.append(("checkpoints", m_cps))
+
+        m_om = copy.deepcopy(base_bundle)
+        m_om["omissions"] = [{"ref": sha256_bytes, "reason": "withheld"}]
+        mutations.append(("omissions", m_om))
+
+        m_keys = copy.deepcopy(base_bundle)
+        m_keys["keys"].append(
+            {"keyid": sha256_kid, "algorithm": "ml-dsa-87", "bytes": _b64(worker.pub)}
+        )
+        mutations.append(("keys", m_keys))
+
+        m_pp = copy.deepcopy(base_bundle)
+        m_pp["publicationProofs"] = [
+            {
+                "targetProfileRef": sha256_bytes,
+                "commitment": sha384_ev,
+                "proofRef": sha384_bytes,
+            }
+        ]
+        mutations.append(("publicationProofs.targetProfileRef", m_pp))
+
+        m_pp2 = copy.deepcopy(base_bundle)
+        m_pp2["publicationProofs"] = [
+            {
+                "targetProfileRef": sha384_bytes,
+                "commitment": sha256_ev,
+                "proofRef": sha384_bytes,
+            }
+        ]
+        mutations.append(("publicationProofs.commitment", m_pp2))
+
+        m_pp3 = copy.deepcopy(base_bundle)
+        m_pp3["publicationProofs"] = [
+            {
+                "targetProfileRef": sha384_bytes,
+                "commitment": sha384_ev,
+                "proofRef": sha256_bytes,
+            }
+        ]
+        mutations.append(("publicationProofs.proofRef", m_pp3))
+
+        m_scope = copy.deepcopy(base_bundle)
+        m_scope["scope"]["at"] = [{"stream": "urn:r5e:stream:top-arrays:obs", "seq": 1, "event": sha256_ev}]
+        mutations.append(("scope.at", m_scope))
+
+        m_proof = copy.deepcopy(base_bundle)
+        m_proof["proofs"] = [
+            {"record": sha384_ev, "seal": sha384_ev, "index": 0, "siblings": [sha256_dig]}
+        ]
+        mutations.append(("proofs.siblings", m_proof))
+
+        for label, mutated in mutations:
+            with self.subTest(field=label):
+                rep = verify_provenance_bundle(mutated, trusted_profiles=[b.profile_ref])
+                self.assertEqual(rep["summary"], {"ok": 0, "failed": 1, "incomplete": 0})
+                self.assertEqual(rep["findings"][0]["check"], "shape")
+                self.assertEqual(rep["findings"][0]["code"], "malformed_bundle")
+
+    def test_arbitrary_non_base_definition_patterns_reject_foreign_hashes(self) -> None:
+        self._require_sha384_bundled_defs()
+        pub = MlDsa87Signer(66)
+        worker = MlDsa87Signer(67)
+        ext_kind = "example.com/v1/AuditLink"
+        ext_def = {
+            "format": "r5e.kind-definition/v1",
+            "kind": ext_kind,
+            "description": "Custom extension kind with non-base ref/digest/keyid regexes.",
+            "substrate": "event",
+            "naming": {"mode": "content"},
+            "signatures": 1,
+            "requiresAuthority": False,
+            "conformsTo": [],
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["target", "digest", "signerKey"],
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "pattern": "^evidence:(sha256|sha384):[0-9a-f]{64,96}$",
+                    },
+                    "digest": {
+                        "type": "string",
+                        "pattern": "^(sha256|sha384):[0-9a-f]{64,96}$",
+                    },
+                    "signerKey": {
+                        "type": "string",
+                        "pattern": "^key:[a-z0-9-]+:(sha256|sha384):[0-9a-f]{64,96}$",
+                    },
+                },
+            },
+        }
+        b = _Cnsa2Builder("ext-hash")
+        b.defs_index[ext_kind] = b.add_json_blob(ext_def)
+        b.finalize_profile(issuer_keys=[pub.keyid, worker.keyid])
+        b.add_publication(pub)
+
+        good_ev = "evidence:sha384:" + ("1" * 96)
+        good_dig = "sha384:" + ("2" * 96)
+        bad_ev = "evidence:sha256:" + ("1" * 64)
+        bad_dig = "sha256:" + ("2" * 64)
+        bad_kid = "key:ml-dsa-87:sha256:" + ("3" * 64)
+
+        rec_ok = b.add_record(
+            kind_path=ext_kind,
+            signers=[worker],
+            stream="urn:r5e:stream:ext-hash:s",
+            body={"target": good_ev, "digest": good_dig, "signerKey": worker.keyid},
+        )
+        rec_bad_ev = b.add_record(
+            kind_path=ext_kind,
+            signers=[worker],
+            stream="urn:r5e:stream:ext-hash:s",
+            body={"target": bad_ev, "digest": good_dig, "signerKey": worker.keyid},
+        )
+        rec_bad_dig = b.add_record(
+            kind_path=ext_kind,
+            signers=[worker],
+            stream="urn:r5e:stream:ext-hash:s",
+            body={"target": good_ev, "digest": bad_dig, "signerKey": worker.keyid},
+        )
+        rec_bad_kid = b.add_record(
+            kind_path=ext_kind,
+            signers=[worker],
+            stream="urn:r5e:stream:ext-hash:s",
+            body={"target": good_ev, "digest": good_dig, "signerKey": bad_kid},
+        )
+
+        rep = verify_provenance_bundle(
+            b.bundle(),
+            trusted_profiles=[b.profile_ref],
+            trusted_publishers=[f"{pub.keyid}=r5e.io", f"{pub.keyid}=example.com"],
+        )
+        self.assertEqual(_find(rep, subject=rec_ok, check="body")["result"], "ok")
+        for bad_ref in (rec_bad_ev, rec_bad_dig, rec_bad_kid):
+            self.assertEqual(
+                _find(rep, subject=bad_ref, check="body")["code"],
+                "body_does_not_match_definition",
+            )
+
+    def test_two_reader_extension_trust_r5e_endorsement_and_core_pinning(self) -> None:
+        self._require_sha384_bundled_defs()
+        base_pub = MlDsa87Signer(68)
+        acme_pub = MlDsa87Signer(69)
+        r5e_end = MlDsa87Signer(70)
+        boot = MlDsa87Signer(71)
+        root1 = MlDsa87Signer(72)
+        worker = MlDsa87Signer(73)
+        ext_kind = "acme.example.com/v1/ReleaseAttestation"
+        ext_def = {
+            "format": "r5e.kind-definition/v1",
+            "kind": ext_kind,
+            "description": "Third-party release attestation extension.",
+            "substrate": "event",
+            "naming": {"mode": "content"},
+            "signatures": 1,
+            "requiresAuthority": False,
+            "conformsTo": [],
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["release"],
+                "properties": {"release": {"type": "string", "pattern": "^v[0-9]+\\.[0-9]+$"}},
+            },
+        }
+
+        def build_two_reader_bundle(*, include_r5e_endorsement: bool) -> tuple[dict[str, Any], str, str, str, str | None]:
+            b = _Cnsa2Builder("two-reader")
+            ext_def_ref = b.add_json_blob(ext_def)
+            base_defs_only = dict(b.defs_index)
+            b.defs_index[ext_kind] = ext_def_ref
+            b.finalize_profile(
+                issuer_keys=[
+                    base_pub.keyid,
+                    acme_pub.keyid,
+                    r5e_end.keyid,
+                    boot.keyid,
+                    root1.keyid,
+                    worker.keyid,
+                ]
+            )
+            # Base publisher publishes ONLY base r5e.io definitions (not Acme's namespace)
+            b.defs_index = base_defs_only
+            _, _, dep = b.add_start_genesis(
+                publisher=base_pub,
+                bootstrap=boot,
+                roots=[root1],
+                claimed_by=root1,
+                threshold=1,
+            )
+            b.defs_index[ext_kind] = ext_def_ref
+            # Acme publishes its own namespace extension
+            b.add_record(
+                kind_path=DEFINITION_PUBLISHED_KIND,
+                signers=[acme_pub],
+                stream="urn:r5e:stream:two-reader:acme-pubs",
+                body={"definitions": [{"kind": ext_kind, "definition": ext_def_ref}]},
+                captured_at="2026-12-03T10:03:00Z",
+            )
+            r5e_pub_ref: str | None = None
+            if include_r5e_endorsement:
+                r5e_pub_ref = b.add_record(
+                    kind_path=DEFINITION_PUBLISHED_KIND,
+                    signers=[r5e_end],
+                    stream="urn:r5e:stream:two-reader:r5e-endorsements",
+                    body={"definitions": [{"kind": ext_kind, "definition": ext_def_ref}]},
+                    captured_at="2026-12-03T10:03:30Z",
+                )
+            b.add_record(
+                kind_path=ENDORSEMENT_KIND,
+                signers=[root1],
+                stream="urn:r5e:stream:two-reader:grants",
+                body={
+                    "subject": worker.keyid,
+                    "kinds": [ext_kind],
+                    "mayEndorse": False,
+                    "notBefore": "2026-12-03T10:00:00Z",
+                    "notAfter": "2027-12-03T10:00:00Z",
+                },
+                captured_at="2026-12-03T10:04:00Z",
+            )
+            ext_rec = b.add_record(
+                kind_path=ext_kind,
+                signers=[worker],
+                stream="urn:r5e:stream:two-reader:releases",
+                body={"release": "v1.0"},
+                captured_at="2026-12-03T10:05:00Z",
+            )
+            return b.bundle(), dep, ext_rec, ext_def_ref, r5e_pub_ref
+
+        # Pair 1: NO R5E endorsement
+        bundle_no_r5e, dep1, ext_rec1, ext_ref1, _ = build_two_reader_bundle(
+            include_r5e_endorsement=False
+        )
+        # Reader A trusts Acme for acme.example.com -> exit 0, authority ok, r5eEndorsed=False
+        rep_a = verify_provenance_bundle(
+            bundle_no_r5e,
+            trusted_chain=dep1,
+            trusted_publishers=[
+                f"{base_pub.keyid}=r5e.io",
+                f"{acme_pub.keyid}=acme.example.com",
+            ],
+        )
+        self.assertEqual(report_exit_code(rep_a), 0)
+        self.assertEqual(_find(rep_a, subject=ext_rec1, check="signature")["result"], "ok")
+        self.assertEqual(_find(rep_a, subject=ext_rec1, check="authority")["result"], "ok")
+        self.assertEqual(
+            rep_a["definitions"],
+            [
+                {
+                    "kind": ext_kind,
+                    "r5eEndorsed": False,
+                    "r5eEndorsementRef": None,
+                    "schemaRef": ext_ref1,
+                }
+            ],
+        )
+
+        # Reader B trusts wrong namespace (other.example.com) -> signature ok, authority unestablished (exit 3)
+        rep_b = verify_provenance_bundle(
+            bundle_no_r5e,
+            trusted_chain=dep1,
+            trusted_publishers=[
+                f"{base_pub.keyid}=r5e.io",
+                f"{acme_pub.keyid}=other.example.com",
+            ],
+        )
+        self.assertEqual(report_exit_code(rep_b), 3)
+        self.assertEqual(_find(rep_b, subject=ext_rec1, check="signature")["result"], "ok")
+        f_auth_b = _find(rep_b, subject=ext_rec1, check="authority")
+        self.assertEqual(f_auth_b["result"], "incomplete")
+        self.assertEqual(f_auth_b["code"], "unauthenticated_definition")
+        self.assertEqual(f_auth_b["about"], ext_ref1)
+        self.assertEqual(rep_b["definitions"], rep_a["definitions"])
+
+        # Case 3: WITH R5E cryptographic endorsement -> BOTH readers see r5eEndorsed=True,
+        # while Reader B STILL sees authority unestablished because --r5e-endorser != --trusted-publisher!
+        bundle_r5e, dep2, ext_rec2, ext_ref2, r5e_pub_ref = build_two_reader_bundle(
+            include_r5e_endorsement=True
+        )
+        assert r5e_pub_ref is not None
+        rep_a_r5e = verify_provenance_bundle(
+            bundle_r5e,
+            trusted_chain=dep2,
+            trusted_publishers=[
+                f"{base_pub.keyid}=r5e.io",
+                f"{acme_pub.keyid}=acme.example.com",
+            ],
+            r5e_endorsers=[r5e_end.keyid],
+        )
+        self.assertEqual(report_exit_code(rep_a_r5e), 0)
+        self.assertEqual(
+            rep_a_r5e["definitions"],
+            [
+                {
+                    "kind": ext_kind,
+                    "r5eEndorsed": True,
+                    "r5eEndorsementRef": r5e_pub_ref,
+                    "schemaRef": ext_ref2,
+                }
+            ],
+        )
+
+        rep_b_r5e = verify_provenance_bundle(
+            bundle_r5e,
+            trusted_chain=dep2,
+            trusted_publishers=[f"{base_pub.keyid}=r5e.io"],
+            r5e_endorsers=[r5e_end.keyid],
+        )
+        self.assertEqual(report_exit_code(rep_b_r5e), 3)
+        self.assertEqual(
+            _find(rep_b_r5e, subject=ext_rec2, check="authority")["code"],
+            "unauthenticated_definition",
+        )
+        self.assertEqual(rep_b_r5e["definitions"], rep_a_r5e["definitions"])
+
+        # Case 4: Even a trusted publisher CANNOT redefine Core or Provenance!
+        b_core = _Cnsa2Builder("core-redef")
+        altered_obs = json.loads((BUNDLED_ROOT / "definitions" / f"{OBS_KIND}.json").read_text("utf-8"))
+        altered_obs["description"] = "Tampered Observation definition"
+        forged_obs_ref = b_core.add_json_blob(altered_obs)
+        b_core.defs_index[OBS_KIND] = forged_obs_ref
+        b_core.finalize_profile(issuer_keys=[base_pub.keyid, boot.keyid, root1.keyid, worker.keyid])
+        _, _, dep_c = b_core.add_start_genesis(
+            publisher=base_pub,
+            bootstrap=boot,
+            roots=[root1],
+            claimed_by=root1,
+            threshold=1,
+        )
+        b_core.add_record(
+            kind_path=ENDORSEMENT_KIND,
+            signers=[root1],
+            stream="urn:r5e:stream:core-redef:grants",
+            body={
+                "subject": worker.keyid,
+                "kinds": [OBS_KIND],
+                "mayEndorse": False,
+                "notBefore": "2026-12-03T10:00:00Z",
+                "notAfter": "2027-12-03T10:00:00Z",
+            },
+            captured_at="2026-12-03T10:04:00Z",
+        )
+        obs_forged = b_core.add_record(
+            kind_path=OBS_KIND,
+            signers=[worker],
+            stream="urn:r5e:stream:core-redef:work",
+            body={"topic": "tampered.core", "contentRefs": []},
+            captured_at="2026-12-03T10:05:00Z",
+        )
+        rep_core = verify_provenance_bundle(
+            b_core.bundle(),
+            trusted_chain=dep_c,
+            trusted_publishers=[f"{base_pub.keyid}=r5e.io"],
+        )
+        self.assertEqual(report_exit_code(rep_core, allow_incomplete=True), 1)
+        self.assertEqual(
+            _find(rep_core, subject=obs_forged, check="body")["code"],
+            "core_definition_mismatch",
+        )
+        self.assertEqual(
+            _find(rep_core, subject=obs_forged, check="authority")["code"],
+            "core_definition_mismatch",
+        )
+        self.assertNotIn("definitions", rep_core)
+
+    def test_ruling2_standalone_trusted_root_rejected_and_combined_chain_root_pin(self) -> None:
+        self._require_sha384_bundled_defs()
+        pub = MlDsa87Signer(74)
+        boot = MlDsa87Signer(75)
+        r1 = MlDsa87Signer(76)
+        r2 = MlDsa87Signer(77)
+        stranger = MlDsa87Signer(78)
+        worker = MlDsa87Signer(79)
+
+        b = _Cnsa2Builder("ruling2-pin")
+        b.finalize_profile(issuer_keys=[pub.keyid, boot.keyid, r1.keyid, r2.keyid, worker.keyid])
+        _, _, dep = b.add_start_genesis(
+            publisher=pub,
+            bootstrap=boot,
+            roots=[r1, r2],
+            claimed_by=r1,
+            threshold=2,
+        )
+        b.add_record(
+            kind_path=ENDORSEMENT_KIND,
+            signers=[r1, r2],
+            stream="urn:r5e:stream:ruling2-pin:grants",
+            body={
+                "subject": worker.keyid,
+                "kinds": [OBS_KIND],
+                "mayEndorse": False,
+                "notBefore": "2026-12-03T10:00:00Z",
+                "notAfter": "2027-12-03T10:00:00Z",
+            },
+            captured_at="2026-12-03T10:05:00Z",
+        )
+        obs = b.add_record(
+            kind_path=OBS_KIND,
+            signers=[worker],
+            stream="urn:r5e:stream:ruling2-pin:work",
+            body={"topic": "ruling2", "contentRefs": []},
+            captured_at="2026-12-03T10:06:00Z",
+        )
+        bundle = b.bundle()
+
+        # 1. Standalone trusted_roots without trusted_chain -> ProvenanceInputError!
+        with self.assertRaises(ProvenanceInputError):
+            verify_provenance_bundle(bundle, trusted_roots=[r1.keyid])
+        # 2. Empty trusted_roots (with or without trusted_chain) -> ProvenanceInputError!
+        with self.assertRaises(ProvenanceInputError):
+            verify_provenance_bundle(bundle, trusted_roots=[])
+        with self.assertRaises(ProvenanceInputError):
+            verify_provenance_bundle(bundle, trusted_chain=dep, trusted_roots=[])
+
+        # 3. Combined trusted_chain + trusted_roots (matching head root set) -> ok!
+        rep_ok = verify_provenance_bundle(
+            bundle,
+            trusted_chain=dep,
+            trusted_roots=[r1.keyid],
+            trusted_publishers=[f"{pub.keyid}=r5e.io"],
+        )
+        self.assertEqual(report_exit_code(rep_ok), 0)
+        self.assertEqual(_find(rep_ok, subject=obs, check="authority")["result"], "ok")
+
+        # 4. Combined trusted_chain + non-member trusted_root -> pinned_root_not_in_chain, no report.start, authority fails!
+        rep_bad = verify_provenance_bundle(
+            bundle,
+            trusted_chain=dep,
+            trusted_roots=[stranger.keyid],
+            trusted_publishers=[f"{pub.keyid}=r5e.io"],
+        )
+        self.assertEqual(report_exit_code(rep_bad), 1)
+        f_start = _find(rep_bad, subject=dep, check="start")
+        self.assertEqual(f_start["result"], "failed")
+        self.assertEqual(f_start["code"], "pinned_root_not_in_chain")
+        self.assertEqual(f_start["about"], stranger.keyid)
+        self.assertNotIn("start", rep_bad)
+        self.assertEqual(_find(rep_bad, subject=obs, check="authority")["result"], "failed")
 
     def test_default_cli_rejects_legacy_block0_while_opt_in_profile_still_verifies(self) -> None:
         genesis_path = (
