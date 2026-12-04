@@ -593,6 +593,8 @@ class LinearRegex:
             return True
         if n == 0:
             return False
+        if self._eps_ft[start] & match_bit:
+            return True
 
         char_mask = self._char_mask
         outs = self._outs

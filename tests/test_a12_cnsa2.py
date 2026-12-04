@@ -7,6 +7,7 @@ import copy
 import hashlib
 import io
 import json
+import re
 import time
 import unittest
 from pathlib import Path
@@ -19,6 +20,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
+from r5e_verify._linear_regex import compile_linear_regex
 from r5e_verify.cli import main as cli_main
 from r5e_verify.provenance import (
     BADGE_KIND,
@@ -1764,6 +1766,325 @@ class A12RatifiedRulesTests(unittest.TestCase):
             "c379ee8e555219daad6e2e0c3c7cf2ab0009a2823ea6f75eb914aaef3365d9ed",
         )
         self.assertEqual(LEGACY_V2_SHA256_SUITE.hash_alg, "sha256")
+
+    def test_linear_regex_differential_against_re(self) -> None:
+        defs_dir = BUNDLED_ROOT / "definitions"
+        def_files = sorted(
+            p
+            for p in defs_dir.rglob("*.json")
+            if p.name not in ("index.json", "r5e.core.json", "r5e.provenance.json")
+        )
+        self.assertEqual(len(def_files), 28)
+
+        extracted: dict[str, list[str]] = {}
+
+        def _collect(node: Any, path: str, fname: str) -> None:
+            if isinstance(node, dict):
+                for field in ("pattern", "keys"):
+                    val = node.get(field)
+                    if isinstance(val, str):
+                        extracted.setdefault(val, []).append(f"{fname}:{path}.{field}")
+                for k, v in node.items():
+                    _collect(v, f"{path}.{k}" if path else k, fname)
+            elif isinstance(node, list):
+                for i, v in enumerate(node):
+                    _collect(v, f"{path}[{i}]", fname)
+
+        for df in def_files:
+            _collect(json.loads(df.read_text(encoding="utf-8")), "", str(df.relative_to(defs_dir)))
+
+        # Per-regex positive, boundary, and negative inputs for EVERY pattern/keys regex
+        # shipped across all 28 base definitions.
+        hex96 = "0123456789abcdef" * 6
+        hex64 = "a" * 64
+        per_regex_cases: dict[str, list[str]] = {
+            "^[A-Za-z][A-Za-z0-9_.-]{0,63}$": [
+                "a",
+                "Z",
+                "a" + "0_.-" * 15 + "xyz",  # 64 chars (exact max)
+                "a" + "b" * 63,  # 64 chars (exact max)
+                "a" + "b" * 64,  # 65 chars (over max)
+                "",
+                "0abc",
+                "_abc",
+                "-abc",
+                ".abc",
+                "a b",
+                "a/b",
+                "a:b",
+                "a\tb",
+                "a\nb",
+                "abc\n",
+                "é",
+            ],
+            "^(evidence|bytes|event):[a-z0-9-]+:[0-9a-f]+$": [
+                f"evidence:sha384:{hex96}",
+                f"bytes:sha384:{hex96}",
+                f"event:sha256:{hex64}",
+                "evidence:a-0:0",
+                "bytes:sha384:a",
+                "",
+                f"other:sha384:{hex96}",
+                f"evidence:SHA384:{hex96}",
+                f"evidence:sha384:{hex96.upper()}",
+                "evidence::aa",
+                "evidence:sha384:",
+                f"evidence:sha384:{hex96}:extra",
+                f"evidence:sha384:{hex96}\n",
+            ],
+            "^.+$": [
+                "a",
+                " ",
+                "urn:actor:1",
+                "hello world 123 !@#",
+                "unicode-é-α-😀",
+                "\t",
+                "",
+                "\n",
+                "a\nb",
+                "a\n",
+            ],
+            "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$": [
+                "2026-12-03T10:00:00Z",
+                "2026-12-03T10:00:00.1Z",
+                "2026-12-03T10:00:00.123456789Z",
+                "2026-12-03T10:00:00+00:00",
+                "2026-12-03T10:00:00-08:30",
+                "2026-12-03T10:00:00.5+05:30",
+                "2026-12-03T10:00:00.Z",
+                "2026-12-03T10:00:00.1234567890Z",  # 10 fractional digits (over max 9)
+                "2026-12-03 10:00:00Z",
+                "2026-12-03t10:00:00Z",
+                "2026-12-03T10:00:00z",
+                "2026-12-3T10:00:00Z",
+                "2026-12-03T10:00:00",
+                "2026-12-03T10:00:00Z\n",
+                "",
+            ],
+            "^[A-Za-z][A-Za-z0-9+.-]*:[^\\s]+$": [
+                "urn:r5e:stream:prod:start",
+                "https://example.com/a/b?c=1#d",
+                "mailto:alice@example.com",
+                "a+b-c.0:x",
+                "a:é",
+                "",
+                "urn:",
+                ":abc",
+                "1abc:def",
+                "urn:has space",
+                "urn:has\ttab",
+                "urn:has\nnewline",
+                "urn:has\u00a0nbsp",
+                "urn:ok\n",
+                "no-colon",
+            ],
+            "^[a-z0-9-]+$": [
+                "ml-dsa-87",
+                "es384",
+                "0",
+                "-",
+                "a-0-b",
+                "",
+                "ML-DSA-87",
+                "ml_dsa_87",
+                "ml.dsa",
+                "ml-dsa-87\n",
+                " ",
+            ],
+            "^[a-z0-9-]+:[0-9a-f]+$": [
+                f"sha384:{hex96}",
+                f"sha256:{hex64}",
+                "a-0:f",
+                "",
+                "sha384:",
+                ":abcd",
+                "SHA384:abcd",
+                "sha384:ABCD",
+                f"evidence:sha384:{hex96}",
+                f"sha384:{hex96}\n",
+            ],
+            "^[a-z0-9.-]+/v[0-9a-z]+/[A-Za-z0-9]+$": [
+                "provenance.r5e.io/v2/Observation",
+                "core.r5e.io/v1/Artifact",
+                "acme.example.com/v1alpha1/CustomKind2",
+                "a/v0/A",
+                "",
+                "provenance.r5e.io/2/Observation",
+                "provenance.r5e.io/v/Observation",
+                "provenance.r5e.io/v2/",
+                "provenance.r5e.io/v2/Bad_Kind",
+                "PROVENANCE.r5e.io/v2/Observation",
+                "provenance.r5e.io/v2/Observation/extra",
+                "provenance.r5e.io/v2/Observation\n",
+            ],
+            "^[a-z0-9][a-z0-9-]*$": [
+                "a",
+                "0",
+                "prod-us-west-2",
+                "0-",
+                "",
+                "-prod",
+                "Prod",
+                "prod_1",
+                "prod.1",
+                "prod\n",
+            ],
+            "^[a-z0-9][a-z0-9.-]*/[a-z0-9][a-z0-9-]*$": [
+                "r5e.suite/cnsa2-v1",
+                "r5e.suite/v2-sha256",
+                "0/0",
+                "a.-/b-",
+                "",
+                ".r5e/cnsa2-v1",
+                "-r5e/cnsa2-v1",
+                "r5e/-cnsa2",
+                "r5e/cnsa2.v1",
+                "R5E/cnsa2",
+                "r5e.suite/cnsa2-v1/extra",
+                "r5e.suite/cnsa2-v1\n",
+            ],
+            "^[a-z][a-z0-9-]*$": [
+                "a",
+                "person",
+                "hsm-fips-140",
+                "a-",
+                "",
+                "0person",
+                "-person",
+                "Person",
+                "person_1",
+                "person\n",
+            ],
+            "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)*$": [
+                "a",
+                "health",
+                "a.b",
+                "a_1-2.b_3-4.c0",
+                "role.es384.check",
+                "",
+                "0abc",
+                ".a",
+                "a.",
+                "a..b",
+                "a.0b",
+                "A.b",
+                "a.B",
+                "a b",
+                "a.b\n",
+            ],
+            "^bytes:[a-z0-9-]+:[0-9a-f]+#[a-z0-9.-]+/v[0-9a-z]+/[A-Za-z0-9]+$": [
+                f"bytes:sha384:{hex96}#provenance.r5e.io/v2/Observation",
+                "bytes:a:0#x/v1/Y",
+                "",
+                f"evidence:sha384:{hex96}#provenance.r5e.io/v2/Observation",
+                f"bytes:sha384:{hex96}",
+                f"bytes:sha384:{hex96}#",
+                f"bytes:sha384:{hex96}#provenance.r5e.io/v2/Bad_Kind",
+                f"bytes:sha384:{hex96}#provenance.r5e.io/v2/Observation\n",
+            ],
+            "^bytes:[a-z0-9-]+:[0-9a-f]+$": [
+                f"bytes:sha384:{hex96}",
+                "bytes:a-0:0f",
+                "",
+                f"evidence:sha384:{hex96}",
+                "bytes:sha384:",
+                "bytes:sha384:AA",
+                f"bytes:sha384:{hex96}\n",
+            ],
+            "^evidence:[a-z0-9-]+:[0-9a-f]+$": [
+                f"evidence:sha384:{hex96}",
+                "evidence:a-0:0f",
+                "",
+                f"bytes:sha384:{hex96}",
+                "evidence:sha384:",
+                "evidence:sha384:FF",
+                f"evidence:sha384:{hex96}\n",
+            ],
+            "^key:[a-z0-9-]+:[a-z0-9-]+:[0-9a-f]+$": [
+                f"key:ml-dsa-87:sha384:{hex96}",
+                f"key:es384:sha384:{hex96}",
+                "key:a:b:0",
+                "",
+                f"key:ML-DSA-87:sha384:{hex96}",
+                f"key:ml-dsa-87:sha384:{hex96.upper()}",
+                f"key:ml-dsa-87:{hex96}",
+                f"key:ml-dsa-87:sha384:{hex96}:extra",
+                f"key:ml-dsa-87:sha384:{hex96}\n",
+            ],
+            "^urn:r5e:session:[^\\s]+$": [
+                "urn:r5e:session:abc-123",
+                "urn:r5e:session:é/α",
+                "",
+                "urn:r5e:session:",
+                "urn:r5e:session:has space",
+                "urn:r5e:session:has\ttab",
+                "urn:r5e:session:has\u00a0nbsp",
+                "urn:r5e:session:ok\n",
+                "urn:r5e:other:abc",
+            ],
+        }
+
+        # Every single pattern/keys regex across all 28 base definitions MUST be explicitly covered.
+        self.assertEqual(set(extracted.keys()), set(per_regex_cases.keys()))
+
+        all_probe_strings = sorted({s for vals in per_regex_cases.values() for s in vals})
+
+        for rx, own_samples in sorted(per_regex_cases.items()):
+            lin = compile_linear_regex(rx)
+            # Every base regex uses $ for strict end-of-string (matching Rust regex::Regex &
+            # JSON Schema). In Python `re`, `$` also matches before a trailing `\n`, whereas
+            # `\Z` enforces true end-of-string.
+            strict_py_re = re.compile(rx[:-1] + r"\Z" if rx.endswith("$") else rx)
+            raw_py_re = re.compile(rx)
+
+            own_hits = [lin.search(s) for s in own_samples]
+            self.assertTrue(any(own_hits), f"no positive sample for {rx!r}")
+            self.assertFalse(all(own_hits), f"no negative sample for {rx!r}")
+
+            for s in all_probe_strings:
+                got = lin.search(s)
+                expected_strict = strict_py_re.search(s) is not None
+                self.assertEqual(
+                    got,
+                    expected_strict,
+                    f"strict drift on regex {rx!r} input {s!r}: lin={got}, re(\\Z)={expected_strict}",
+                )
+                if not s.endswith("\n"):
+                    expected_raw = raw_py_re.search(s) is not None
+                    self.assertEqual(
+                        got,
+                        expected_raw,
+                        f"raw re drift on regex {rx!r} input {s!r}: lin={got}, re={expected_raw}",
+                    )
+
+        # Also differentially test general regular constructs (unanchored, anchors, char classes,
+        # nullable loops, escapes, bounded quantifiers, lazy quantifiers, literal braces).
+        general_cases: list[tuple[str, list[str]]] = [
+            ("foo", ["foo", "xxfooyy", "xxfoo", "fooyy", "fo", ""]),
+            ("$", ["", "abc", "\n"]),
+            ("^$", ["", "a", "\n"]),
+            ("(?:ab|cd)+", ["ab", "cd", "abcdab", "ac", ""]),
+            ("(a|)*", ["", "a", "aaa", "b"]),
+            ("[-a]+", ["-", "a", "-a-a", "b", ""]),
+            ("[a-]+", ["-", "a", "a-a-", "b", ""]),
+            ("[]a]+", ["]", "a", "]a]", "b", ""]),
+            ("[^]a]+", ["b", "xyz", "]", "a", ""]),
+            (r"[^\s]+", ["abc", "é", " ", "\t", "\u00a0", ""]),
+            (r"[^\S]+", [" ", "\t", "\r", "\u00a0", "a", ""]),
+            (r"^\d{2,4}$", ["1", "12", "123", "1234", "12345", "12a"]),
+            (r"^\w+\x41\u00e9$", ["xAé", "_0Aé", "Aé", "xAe"]),
+            (r"^a{2,}?b$", ["ab", "aab", "aaab", "aaa"]),
+            (r"^a{foo}b$", ["a{foo}b", "ab"]),
+        ]
+        for rx, samples in general_cases:
+            lin = compile_linear_regex(rx)
+            strict_py_re = re.compile(rx[:-1] + r"\Z" if rx.endswith("$") else rx)
+            for s in samples:
+                self.assertEqual(
+                    lin.search(s),
+                    strict_py_re.search(s) is not None,
+                    f"general drift on regex {rx!r} input {s!r}",
+                )
 
 
 if __name__ == "__main__":
