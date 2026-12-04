@@ -1,0 +1,1008 @@
+"""Comprehensive unit tests for ratified Amendment A12 (`r5e.suite/cnsa2-v1`)."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import json
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+from r5e_verify.cli import main as cli_main
+from r5e_verify.provenance import (
+    BADGE_KIND,
+    CHAIN_STARTED_KIND,
+    CHECKPOINT_KIND,
+    CNSA2_V1_SUITE,
+    DEFINITION_PUBLISHED_KIND,
+    DEPLOYMENT_KIND,
+    DSSE_PAYLOAD_TYPE,
+    ENDORSEMENT_KIND,
+    EPOCH_SEAL_KIND,
+    LEGACY_V2_SHA256_SUITE,
+    P384_N,
+    PROVENANCE_EPOCH_FORMAT,
+    PROVENANCE_EXPORT_FORMAT,
+    REVOCATION_KIND,
+    ROOT_CHANGE_APPROVAL_KIND,
+    ROOTS_CHANGED_KIND,
+    SUITE_CNSA2_V1,
+    bytes_ref,
+    canonical_json_bytes,
+    compute_key_id,
+    dsse_pae,
+    evidence_ref,
+    is_admissible_public_key,
+    merkle_root_for_events,
+    verify_merkle_inclusion,
+    verify_provenance_bundle,
+    verify_signature,
+)
+from tests._mldsa87_test_signer import MlDsa87TestKey
+
+BUNDLED_ROOT = Path(__file__).resolve().parent.parent / "r5e_verify" / "provenance_data"
+OBS_KIND = "provenance.r5e.io/v2/Observation"
+
+
+def _b64(raw: bytes) -> str:
+    return base64.b64encode(raw).decode("ascii")
+
+
+class MlDsa87Signer:
+    def __init__(self, seed_id: int) -> None:
+        seed = hashlib.sha256(f"a12-mldsa87-test-seed-{seed_id}".encode("ascii")).digest()
+        self.key = MlDsa87TestKey.from_seed(seed)
+        self.pub = self.key.pk
+        self.alg = "ml-dsa-87"
+        kid = compute_key_id("ml-dsa-87", self.pub)
+        assert kid is not None
+        self.keyid = kid
+
+    def key_entry(self) -> dict[str, Any]:
+        return {"keyid": self.keyid, "algorithm": "ml-dsa-87", "bytes": _b64(self.pub)}
+
+    def pub_obj(self) -> dict[str, str]:
+        return {"algorithm": "ml-dsa-87", "bytes": _b64(self.pub)}
+
+    def sign(self, message: bytes, *, external_mu: bool = False) -> bytes:
+        if external_mu:
+            tr = hashlib.shake_256(self.pub).digest(64)
+            mu = hashlib.shake_256(tr + b"\x00\x00" + message).digest(64)
+            return self.key.sign_mu(mu, rnd=bytes([0x33]) * 32)
+        return self.key.sign(message)
+
+
+class Es384Signer:
+    def __init__(self, private_value: int) -> None:
+        self.alg = "es384"
+        self.priv = ec.derive_private_key(private_value, ec.SECP384R1())
+        self.pub = self.priv.public_key().public_bytes(
+            Encoding.X962, PublicFormat.UncompressedPoint
+        )
+        kid = compute_key_id("es384", self.pub)
+        assert kid is not None
+        self.keyid = kid
+
+    def key_entry(self) -> dict[str, Any]:
+        return {"keyid": self.keyid, "algorithm": "es384", "bytes": _b64(self.pub)}
+
+    def pub_obj(self) -> dict[str, str]:
+        return {"algorithm": "es384", "bytes": _b64(self.pub)}
+
+    def sign(self, message: bytes, *, high_s: bool = False) -> bytes:
+        der = self.priv.sign(message, ec.ECDSA(hashes.SHA384()))
+        r, s = decode_dss_signature(der)
+        if high_s:
+            if s <= P384_N // 2:
+                s = P384_N - s
+        else:
+            if s > P384_N // 2:
+                s = P384_N - s
+        return r.to_bytes(48, "big") + s.to_bytes(48, "big")
+
+
+class _DroppedEd25519Signer:
+    """Test helper producing `key:ed25519:sha384:...` to test Layer 1 dropped-alg rejection."""
+
+    def __init__(self, seed_byte: int = 1) -> None:
+        self.priv = Ed25519PrivateKey.from_private_bytes(bytes([seed_byte]) * 32)
+        self.pub = self.priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        self.alg = "ed25519"
+        digest = hashlib.sha384(b"\x07ed25519" + self.pub).hexdigest()
+        self.keyid = f"key:ed25519:sha384:{digest}"
+
+    def key_entry(self) -> dict[str, Any]:
+        return {"keyid": self.keyid, "algorithm": "ed25519", "bytes": _b64(self.pub)}
+
+    def sign(self, message: bytes) -> bytes:
+        return self.priv.sign(message)
+
+
+class _Cnsa2Builder:
+    """Builds self-contained `r5e.suite/cnsa2-v1` bundles using bundled SHA-384 definitions."""
+
+    def __init__(self, deployment: str = "acme") -> None:
+        self.deployment = deployment
+        self.start_stream = f"urn:r5e:stream:{deployment}:start"
+        self.defs_index: dict[str, str] = json.loads(
+            (BUNDLED_ROOT / "definitions" / "index.json").read_text("utf-8")
+        )
+        self.blobs: list[dict[str, Any]] = []
+        self.keys: list[dict[str, Any]] = []
+        self.records: list[dict[str, Any]] = []
+        self.seals: list[str] = []
+        self.proofs: list[dict[str, Any]] = []
+        self.omissions: list[dict[str, Any]] = []
+        self.checkpoints: list[str] = []
+        self._key_ids: set[str] = set()
+        self._stream_state: dict[str, tuple[int, str | None]] = {}
+        self._seal_prev: dict[str, str | None] = {}
+        self.policy_ref = self.add_blob(b"cnsa2-policy-v1")
+        self.profile_ref: str = ""
+
+    def add_key(self, signer: Any) -> Any:
+        if signer.keyid not in self._key_ids:
+            self._key_ids.add(signer.keyid)
+            self.keys.append(signer.key_entry())
+        return signer
+
+    def add_blob(self, raw: bytes) -> str:
+        ref = bytes_ref(raw)
+        if not any(b["ref"] == ref for b in self.blobs):
+            self.blobs.append({"ref": ref, "base64": _b64(raw)})
+        return ref
+
+    def add_json_blob(self, obj: dict[str, Any]) -> str:
+        return self.add_blob(canonical_json_bytes(obj))
+
+    def finalize_profile(
+        self,
+        *,
+        issuer_keys: list[str],
+        sealer_keys: list[str] | None = None,
+    ) -> str:
+        profile = {
+            "format": "r5e.capture-profile/v2",
+            "schemas": dict(self.defs_index),
+            "authority": {
+                "bindings": [
+                    {
+                        "streamPrefix": "urn:r5e:stream:",
+                        "actorPrefixes": ["urn:r5e:actor:"],
+                        "issuerKeys": list(dict.fromkeys(issuer_keys)),
+                        "sealerKeys": list(dict.fromkeys(sealer_keys or [])),
+                    }
+                ],
+                "checkpointKeys": [],
+            },
+            "durability": {
+                "failureDomain": "local",
+                "requiredPayloads": "submitted",
+                "onFailure": "refuse",
+            },
+            "policyRequiredKinds": [],
+            "deploymentPolicyRef": self.policy_ref,
+        }
+        self.profile_ref = self.add_json_blob(profile)
+        return self.profile_ref
+
+    def add_record(
+        self,
+        *,
+        kind_path: str,
+        signers: list[Any],
+        stream: str,
+        body: dict[str, Any],
+        captured_at: str = "2026-12-03T12:00:00Z",
+        actor: str = "urn:r5e:actor:service",
+        seq: int | None = None,
+        previous: str | None = None,
+        external_mu: bool = False,
+    ) -> str:
+        for s in signers:
+            self.add_key(s)
+        api_ver, kind = kind_path.rsplit("/", 1)
+        if seq is None:
+            prev_seq, prev_ref = self._stream_state.get(stream, (0, None))
+            seq = prev_seq + 1
+            if previous is None:
+                previous = prev_ref
+        payload: dict[str, Any] = {
+            "apiVersion": api_ver,
+            "kind": kind,
+            "schemaRef": self.defs_index[kind_path],
+            "profileRef": self.profile_ref,
+            "issuer": signers[0].keyid,
+            "actor": actor,
+            "stream": stream,
+            "seq": seq,
+            "previous": previous,
+            "capturedAt": captured_at,
+            "body": body,
+        }
+        raw = canonical_json_bytes(payload)
+        msg = dsse_pae(DSSE_PAYLOAD_TYPE, raw)
+        sigs: list[dict[str, str]] = []
+        for s in signers:
+            sig_bytes = (
+                s.sign(msg, external_mu=external_mu)
+                if isinstance(s, MlDsa87Signer)
+                else s.sign(msg)
+            )
+            sigs.append({"keyid": s.keyid, "sig": _b64(sig_bytes)})
+        ref = evidence_ref(raw)
+        self.records.append(
+            {
+                "ref": ref,
+                "envelope": {
+                    "payloadType": DSSE_PAYLOAD_TYPE,
+                    "payload": _b64(raw),
+                    "signatures": sigs,
+                },
+            }
+        )
+        self._stream_state[stream] = (seq, ref)
+        return ref
+
+    def add_publication(
+        self,
+        publisher: MlDsa87Signer,
+        captured_at: str = "2026-12-03T10:00:00Z",
+    ) -> tuple[str, list[dict[str, str]]]:
+        defs_list = [
+            {"kind": k, "definition": d} for k, d in sorted(self.defs_index.items())
+        ]
+        pub_ref = self.add_record(
+            kind_path=DEFINITION_PUBLISHED_KIND,
+            signers=[publisher],
+            stream=f"urn:r5e:stream:{self.deployment}:publications",
+            body={"definitions": defs_list},
+            captured_at=captured_at,
+        )
+        return pub_ref, defs_list
+
+    def add_start_genesis(
+        self,
+        *,
+        publisher: MlDsa87Signer,
+        bootstrap: MlDsa87Signer,
+        roots: list[Any],
+        claimed_by: Any,
+        threshold: int,
+        custodians: list[dict[str, str]] | None = None,
+        recovery_keys: list[str] | None = None,
+        suite: str | None = SUITE_CNSA2_V1,
+        cs_time: str = "2026-12-03T10:01:00Z",
+        dep_time: str = "2026-12-03T10:02:00Z",
+    ) -> tuple[str, str, str]:
+        pub_ref, defs_list = self.add_publication(publisher)
+        cs_body: dict[str, Any] = {
+            "deployment": self.deployment,
+            "bootstrap": bootstrap.keyid,
+            "bootstrapKey": bootstrap.pub_obj(),
+            "publication": pub_ref,
+            "publisher": publisher.keyid,
+            "definitions": defs_list,
+        }
+        if suite is not None:
+            cs_body["suite"] = suite
+        cs_ref = self.add_record(
+            kind_path=CHAIN_STARTED_KIND,
+            signers=[bootstrap],
+            stream=self.start_stream,
+            body=cs_body,
+            captured_at=cs_time,
+        )
+        dep_body: dict[str, Any] = {
+            "accepts": cs_ref,
+            "bootstrap": bootstrap.keyid,
+            "claimedBy": claimed_by.keyid,
+            "roots": [
+                {"key": r.keyid, "publicKey": r.pub_obj(), "holder": "person"} for r in roots
+            ],
+            "threshold": threshold,
+        }
+        if custodians:
+            dep_body["custodians"] = custodians
+        if recovery_keys:
+            dep_body["recoveryKeys"] = recovery_keys
+        dep_ref = self.add_record(
+            kind_path=DEPLOYMENT_KIND,
+            signers=[bootstrap, claimed_by],
+            stream=self.start_stream,
+            body=dep_body,
+            captured_at=dep_time,
+        )
+        return pub_ref, cs_ref, dep_ref
+
+    def add_epoch_seal(
+        self,
+        *,
+        sealer: MlDsa87Signer,
+        sealed_stream: str,
+        events: list[str],
+        first_seq: int = 1,
+        captured_at: str = "2026-12-03T12:05:00Z",
+    ) -> str:
+        manifest = {"format": PROVENANCE_EPOCH_FORMAT, "events": events}
+        manifest_ref = self.add_json_blob(manifest)
+        root_digest = merkle_root_for_events(events)
+        body: dict[str, Any] = {
+            "stream": sealed_stream,
+            "firstSeq": first_seq,
+            "lastSeq": first_seq + len(events) - 1,
+            "root": root_digest,
+            "manifestRef": manifest_ref,
+        }
+        prev_seal = self._seal_prev.get(sealed_stream)
+        if prev_seal is not None:
+            body["previousSeal"] = prev_seal
+        seal_ref = self.add_record(
+            kind_path=EPOCH_SEAL_KIND,
+            signers=[sealer],
+            stream=f"urn:r5e:stream:{self.deployment}:seals",
+            body=body,
+            captured_at=captured_at,
+        )
+        self._seal_prev[sealed_stream] = seal_ref
+        self.seals.append(seal_ref)
+        return seal_ref
+
+    def bundle(self) -> dict[str, Any]:
+        return {
+            "format": PROVENANCE_EXPORT_FORMAT,
+            "scope": {"query": {"kind": "test"}, "at": []},
+            "records": self.records,
+            "blobs": self.blobs,
+            "keys": self.keys,
+            "seals": self.seals,
+            "checkpoints": self.checkpoints,
+            "proofs": self.proofs,
+            "publicationProofs": [],
+            "omissions": self.omissions,
+        }
+
+
+def _find(rep: dict[str, Any], *, subject: str, check: str) -> dict[str, Any]:
+    matches = [
+        f for f in rep["findings"] if f["subject"] == subject and f["check"] == check
+    ]
+    assert len(matches) == 1, f"expected 1 finding for ({subject}, {check}), got {matches}"
+    return matches[0]
+
+
+def _find_all(rep: dict[str, Any], *, subject: str, check: str) -> list[dict[str, Any]]:
+    return [f for f in rep["findings"] if f["subject"] == subject and f["check"] == check]
+
+
+class A12PrimitivesTests(unittest.TestCase):
+    def test_default_suite_is_cnsa2_sha384_and_rejects_classical_256(self) -> None:
+        self.assertEqual(CNSA2_V1_SUITE.name, SUITE_CNSA2_V1)
+        b_ref = bytes_ref(b"abc")
+        self.assertTrue(b_ref.startswith("bytes:sha384:"))
+        self.assertEqual(len(b_ref), len("bytes:sha384:") + 96)
+
+        e_ref = evidence_ref(b"{}")
+        self.assertTrue(e_ref.startswith("evidence:sha384:"))
+        self.assertEqual(len(e_ref), len("evidence:sha384:") + 96)
+
+        mldsa = MlDsa87Signer(1)
+        es384 = Es384Signer(11)
+        ed = _DroppedEd25519Signer(1)
+        self.assertTrue(is_admissible_public_key("ml-dsa-87", mldsa.pub))
+        self.assertTrue(is_admissible_public_key("es384", es384.pub))
+        self.assertFalse(is_admissible_public_key("ed25519", ed.pub))
+        self.assertIsNone(compute_key_id("ed25519", ed.pub))
+        self.assertFalse(verify_signature("ed25519", ed.pub, ed.sign(b"m"), b"m"))
+
+        # SHA-384 RFC 9162 Merkle root & inclusion proof
+        r1 = evidence_ref(b'{"a":1}')
+        r2 = evidence_ref(b'{"a":2}')
+        root = merkle_root_for_events([r1, r2])
+        self.assertTrue(root.startswith("sha384:"))
+        self.assertEqual(len(root), len("sha384:") + 96)
+        leaf2 = hashlib.sha384(b"\x00" + bytes.fromhex(r2[len("evidence:sha384:") :])).hexdigest()
+        self.assertTrue(verify_merkle_inclusion(r1, 0, 2, [f"sha384:{leaf2}"], root))
+        self.assertFalse(verify_merkle_inclusion(r1, 0, 2, [f"sha256:{'0' * 64}"], root))
+
+
+class A12RatifiedRulesTests(unittest.TestCase):
+    def _require_sha384_bundled_defs(self) -> None:
+        index = json.loads((BUNDLED_ROOT / "definitions" / "index.json").read_text("utf-8"))
+        sample = next(iter(index.values()))
+        if not sample.startswith("bytes:sha384:"):
+            self.skipTest("bundled definitions not yet synced to A12 SHA-384")
+
+    def test_hybrid_genesis_quorum_l0_external_mu_and_delegated_operator_revocation(self) -> None:
+        self._require_sha384_bundled_defs()
+        pub = MlDsa87Signer(10)
+        boot = MlDsa87Signer(11)
+        r_pqc = MlDsa87Signer(12)
+        r_hw = Es384Signer(13)
+        sealer = MlDsa87Signer(14)
+        operator = MlDsa87Signer(15)
+        gateway = MlDsa87Signer(16)
+
+        for rev_after_seal in (True, False):
+            with self.subTest(rev_after_seal=rev_after_seal):
+                b = _Cnsa2Builder("dev-rehearsal")
+                b.finalize_profile(
+                    issuer_keys=[
+                        pub.keyid,
+                        boot.keyid,
+                        r_pqc.keyid,
+                        r_hw.keyid,
+                        sealer.keyid,
+                        operator.keyid,
+                        gateway.keyid,
+                    ],
+                    sealer_keys=[sealer.keyid],
+                )
+                _, cs_ref, dep_ref = b.add_start_genesis(
+                    publisher=pub,
+                    bootstrap=boot,
+                    roots=[r_pqc, r_hw],
+                    claimed_by=r_pqc,
+                    threshold=2,
+                )
+                # L0: roots [quorum] -> S (EpochSeal only)
+                l0_s = b.add_record(
+                    kind_path=ENDORSEMENT_KIND,
+                    signers=[r_pqc, r_hw],
+                    stream="urn:r5e:stream:dev-rehearsal:grants",
+                    body={
+                        "subject": sealer.keyid,
+                        "kinds": [EPOCH_SEAL_KIND],
+                        "mayEndorse": False,
+                        "notBefore": "2026-12-03T10:00:00Z",
+                        "notAfter": "2027-12-03T10:00:00Z",
+                    },
+                    captured_at="2026-12-03T10:05:00Z",
+                )
+                # L0: roots [quorum] -> O (mayEndorse=True, Observation ONLY, excluding EpochSeal)
+                l0_o = b.add_record(
+                    kind_path=ENDORSEMENT_KIND,
+                    signers=[r_pqc, r_hw],
+                    stream="urn:r5e:stream:dev-rehearsal:grants",
+                    body={
+                        "subject": operator.keyid,
+                        "kinds": [OBS_KIND],
+                        "mayEndorse": True,
+                        "notBefore": "2026-12-03T10:00:00Z",
+                        "notAfter": "2027-12-03T10:00:00Z",
+                    },
+                    captured_at="2026-12-03T10:06:00Z",
+                )
+                # O -> G (1 ml-dsa-87 sig)
+                l1_g = b.add_record(
+                    kind_path=ENDORSEMENT_KIND,
+                    signers=[operator],
+                    stream="urn:r5e:stream:dev-rehearsal:grants",
+                    body={
+                        "parent": l0_o,
+                        "subject": gateway.keyid,
+                        "kinds": [OBS_KIND],
+                        "mayEndorse": False,
+                        "notBefore": "2026-12-03T10:00:00Z",
+                        "notAfter": "2027-12-03T10:00:00Z",
+                    },
+                    captured_at="2026-12-03T10:07:00Z",
+                )
+                # G signs workload Observation using external-mu ML-DSA-87!
+                obs_blob = b.add_blob(b"external-mu cnsa2 payload")
+                obs_ref = b.add_record(
+                    kind_path=OBS_KIND,
+                    signers=[gateway],
+                    stream="urn:r5e:stream:dev-rehearsal:work",
+                    body={"topic": "cnsa2.external_mu", "contentRefs": [obs_blob]},
+                    captured_at="2026-12-03T11:00:00Z",
+                    external_mu=True,
+                )
+                # S seals work stream at s = 11:05:00Z
+                seal_ref = b.add_epoch_seal(
+                    sealer=sealer,
+                    sealed_stream="urn:r5e:stream:dev-rehearsal:work",
+                    events=[obs_ref],
+                    first_seq=1,
+                    captured_at="2026-12-03T11:05:00Z",
+                )
+                # O revokes O -> G alone with 1 ml-dsa-87 sig at e
+                rev_time = "2026-12-03T11:10:00Z" if rev_after_seal else "2026-12-03T10:50:00Z"
+                rev_ref = b.add_record(
+                    kind_path=REVOCATION_KIND,
+                    signers=[operator],
+                    stream="urn:r5e:stream:dev-rehearsal:revocations",
+                    body={"target": l1_g, "reason": "operator-shutoff"},
+                    captured_at=rev_time,
+                )
+
+                rep = verify_provenance_bundle(
+                    b.bundle(),
+                    trusted_chain=dep_ref,
+                    trusted_publishers=[f"{pub.keyid}=r5e.io"],
+                )
+                self.assertEqual(_find(rep, subject=cs_ref, check="suite")["result"], "ok")
+                self.assertEqual(_find(rep, subject=dep_ref, check="start")["result"], "ok")
+                self.assertEqual(_find(rep, subject=l0_s, check="authority")["result"], "ok")
+                self.assertEqual(_find(rep, subject=l0_o, check="authority")["result"], "ok")
+                self.assertEqual(_find(rep, subject=rev_ref, check="authority")["result"], "ok")
+                # Sealer stays qualifying and epoch stays ok in BOTH e < s and e > s!
+                self.assertEqual(_find(rep, subject=seal_ref, check="authority")["result"], "ok")
+                self.assertEqual(_find(rep, subject=seal_ref, check="epoch")["result"], "ok")
+
+                obs_auth = _find(rep, subject=obs_ref, check="authority")
+                if rev_after_seal:
+                    self.assertEqual(obs_auth["result"], "ok")
+                    self.assertEqual(rep["summary"]["failed"], 0)
+                    self.assertEqual(rep["summary"]["incomplete"], 0)
+                else:
+                    self.assertEqual(obs_auth["result"], "failed")
+                    self.assertEqual(obs_auth["code"], "ended")
+                    self.assertEqual(obs_auth["about"], rev_ref)
+
+    def test_missing_and_unsupported_suite_revision_fail_layer1(self) -> None:
+        self._require_sha384_bundled_defs()
+        pub = MlDsa87Signer(20)
+        boot = MlDsa87Signer(21)
+        root = MlDsa87Signer(22)
+        for suite_val, expected_code, expected_about in (
+            (None, "missing_suite_revision", None),
+            ("r5e.suite/unknown-v99", "unsupported_suite_revision", "r5e.suite/unknown-v99"),
+        ):
+            with self.subTest(suite_val=suite_val):
+                b = _Cnsa2Builder("suite-test")
+                b.finalize_profile(issuer_keys=[pub.keyid, boot.keyid, root.keyid])
+                _, cs_ref, dep_ref = b.add_start_genesis(
+                    publisher=pub,
+                    bootstrap=boot,
+                    roots=[root],
+                    claimed_by=root,
+                    threshold=1,
+                    suite=suite_val,
+                )
+                rep = verify_provenance_bundle(
+                    b.bundle(),
+                    trusted_chain=dep_ref,
+                    trusted_publishers=[f"{pub.keyid}=r5e.io"],
+                )
+                sf = _find(rep, subject=cs_ref, check="suite")
+                self.assertEqual(sf["layer"], 1)
+                self.assertEqual(sf["result"], "failed")
+                self.assertEqual(sf["code"], expected_code)
+                self.assertEqual(sf["about"], expected_about)
+                self.assertEqual(_find(rep, subject=cs_ref, check="start")["code"], "invalid_start_record")
+
+    def test_pq_root_quorum_invariant_at_deployment_quorum_and_recovery(self) -> None:
+        self._require_sha384_bundled_defs()
+        pub = MlDsa87Signer(30)
+        boot = MlDsa87Signer(31)
+        r_pqc = MlDsa87Signer(32)
+        r_hw = Es384Signer(33)
+        rec_key = MlDsa87Signer(34)
+        cust = MlDsa87Signer(35)
+
+        # 1. Deployment violating count(es384) < threshold (1 es384 with threshold 1)
+        b1 = _Cnsa2Builder("pq-inv-dep")
+        b1.finalize_profile(issuer_keys=[pub.keyid, boot.keyid, r_pqc.keyid, r_hw.keyid])
+        _, _, dep1 = b1.add_start_genesis(
+            publisher=pub,
+            bootstrap=boot,
+            roots=[r_pqc, r_hw],
+            claimed_by=r_pqc,
+            threshold=1,
+        )
+        rep1 = verify_provenance_bundle(
+            b1.bundle(), trusted_chain=dep1, trusted_publishers=[f"{pub.keyid}=r5e.io"]
+        )
+        self.assertEqual(
+            _find(rep1, subject=dep1, check="start")["code"], "insufficient_pq_root_quorum"
+        )
+
+        # 2. Recovery RootsChanged violating count(es384) < threshold
+        b2 = _Cnsa2Builder("pq-inv-rec")
+        b2.finalize_profile(
+            issuer_keys=[pub.keyid, boot.keyid, r_pqc.keyid, r_hw.keyid, rec_key.keyid]
+        )
+        _, _, dep2 = b2.add_start_genesis(
+            publisher=pub,
+            bootstrap=boot,
+            roots=[r_pqc, r_hw],
+            claimed_by=r_pqc,
+            threshold=2,
+            recovery_keys=[rec_key.keyid],
+        )
+        rc_rec = b2.add_record(
+            kind_path=ROOTS_CHANGED_KIND,
+            signers=[rec_key],
+            stream=b2.start_stream,
+            body={
+                "chain": dep2,
+                "replaces": dep2,
+                "authorization": "recovery",
+                "signer": rec_key.keyid,
+                "signerKey": rec_key.pub_obj(),
+                "roots": [
+                    {"key": r_pqc.keyid, "publicKey": r_pqc.pub_obj(), "holder": "person"},
+                    {"key": r_hw.keyid, "publicKey": r_hw.pub_obj(), "holder": "person"},
+                ],
+                "threshold": 1,
+            },
+            captured_at="2026-12-03T11:00:00Z",
+        )
+        rep2 = verify_provenance_bundle(
+            b2.bundle(), trusted_chain=dep2, trusted_publishers=[f"{pub.keyid}=r5e.io"]
+        )
+        self.assertEqual(
+            _find(rep2, subject=rc_rec, check="start")["code"], "insufficient_pq_root_quorum"
+        )
+
+        # 3. Quorum RootsChanged violating count(es384) < threshold
+        b3 = _Cnsa2Builder("pq-inv-quorum")
+        b3.finalize_profile(
+            issuer_keys=[pub.keyid, boot.keyid, r_pqc.keyid, r_hw.keyid, cust.keyid]
+        )
+        _, _, dep3 = b3.add_start_genesis(
+            publisher=pub,
+            bootstrap=boot,
+            roots=[r_pqc, r_hw],
+            claimed_by=r_pqc,
+            threshold=2,
+            custodians=[{"identity": "urn:r5e:person:alice", "key": cust.keyid}],
+        )
+        rc_q = b3.add_record(
+            kind_path=ROOTS_CHANGED_KIND,
+            signers=[r_pqc],
+            stream=b3.start_stream,
+            body={
+                "chain": dep3,
+                "replaces": dep3,
+                "authorization": "quorum",
+                "signer": r_pqc.keyid,
+                "signerKey": r_pqc.pub_obj(),
+                "roots": [
+                    {"key": r_pqc.keyid, "publicKey": r_pqc.pub_obj(), "holder": "person"},
+                    {"key": r_hw.keyid, "publicKey": r_hw.pub_obj(), "holder": "person"},
+                ],
+                "threshold": 1,
+            },
+            captured_at="2026-12-03T11:00:00Z",
+        )
+        rep3 = verify_provenance_bundle(
+            b3.bundle(), trusted_chain=dep3, trusted_publishers=[f"{pub.keyid}=r5e.io"]
+        )
+        self.assertEqual(
+            _find(rep3, subject=rc_q, check="start")["code"], "insufficient_pq_root_quorum"
+        )
+
+    def test_r1_quorum_stray_cosigner_and_threshold_only_supersession(self) -> None:
+        self._require_sha384_bundled_defs()
+        pub = MlDsa87Signer(40)
+        boot = MlDsa87Signer(41)
+        r1 = MlDsa87Signer(42)
+        r2 = MlDsa87Signer(43)
+        c1 = MlDsa87Signer(44)
+        sealer = MlDsa87Signer(45)
+        worker = MlDsa87Signer(46)
+        stranger = MlDsa87Signer(47)
+
+        b = _Cnsa2Builder("thr-change")
+        b.finalize_profile(
+            issuer_keys=[
+                pub.keyid,
+                boot.keyid,
+                r1.keyid,
+                r2.keyid,
+                c1.keyid,
+                sealer.keyid,
+                worker.keyid,
+                stranger.keyid,
+            ],
+            sealer_keys=[sealer.keyid],
+        )
+        _, _, dep = b.add_start_genesis(
+            publisher=pub,
+            bootstrap=boot,
+            roots=[r1, r2],
+            claimed_by=r1,
+            threshold=1,
+            custodians=[{"identity": "urn:r5e:person:c1", "key": c1.keyid}],
+        )
+        # Under R_2 (threshold=1): r1 alone issues L0_sealed (sealed < S_3) and L0_unsealed (unsealed < S_3)
+        l0_sealer_old = b.add_record(
+            kind_path=ENDORSEMENT_KIND,
+            signers=[r1],
+            stream="urn:r5e:stream:thr-change:grants",
+            body={
+                "subject": sealer.keyid,
+                "kinds": [EPOCH_SEAL_KIND],
+                "mayEndorse": False,
+                "notBefore": "2026-12-03T10:00:00Z",
+                "notAfter": "2027-12-03T10:00:00Z",
+            },
+            captured_at="2026-12-03T10:10:00Z",
+        )
+        l0_sealed = b.add_record(
+            kind_path=ENDORSEMENT_KIND,
+            signers=[r1],
+            stream="urn:r5e:stream:thr-change:grants",
+            body={
+                "subject": worker.keyid,
+                "kinds": [OBS_KIND],
+                "mayEndorse": False,
+                "notBefore": "2026-12-03T10:00:00Z",
+                "notAfter": "2027-12-03T10:00:00Z",
+            },
+            captured_at="2026-12-03T10:11:00Z",
+        )
+        # Seal grants stream (seq 1..2) BEFORE S_3 (at 10:20:00Z < 11:00:00Z)
+        b.add_epoch_seal(
+            sealer=sealer,
+            sealed_stream="urn:r5e:stream:thr-change:grants",
+            events=[l0_sealer_old, l0_sealed],
+            first_seq=1,
+            captured_at="2026-12-03T10:20:00Z",
+        )
+        # Unsealed L0 dated BEFORE S_3
+        l0_unsealed = b.add_record(
+            kind_path=ENDORSEMENT_KIND,
+            signers=[r1],
+            stream="urn:r5e:stream:thr-change:grants-unsealed",
+            body={
+                "subject": worker.keyid,
+                "kinds": [OBS_KIND],
+                "mayEndorse": False,
+                "notBefore": "2026-12-03T10:00:00Z",
+                "notAfter": "2027-12-03T10:00:00Z",
+            },
+            captured_at="2026-12-03T10:25:00Z",
+        )
+        # S_3 at 11:00:00Z: SAME roots [r1, r2], threshold raised 1 -> 2!
+        s3 = b.add_record(
+            kind_path=ROOTS_CHANGED_KIND,
+            signers=[r1],
+            stream=b.start_stream,
+            body={
+                "chain": dep,
+                "replaces": dep,
+                "authorization": "quorum",
+                "signer": r1.keyid,
+                "signerKey": r1.pub_obj(),
+                "roots": [
+                    {"key": r1.keyid, "publicKey": r1.pub_obj(), "holder": "person"},
+                    {"key": r2.keyid, "publicKey": r2.pub_obj(), "holder": "person"},
+                ],
+                "threshold": 2,
+                "custodians": [{"identity": "urn:r5e:person:c1", "key": c1.keyid}],
+            },
+            captured_at="2026-12-03T11:00:00Z",
+        )
+        b.add_record(
+            kind_path=ROOT_CHANGE_APPROVAL_KIND,
+            signers=[r1, c1],
+            stream="urn:r5e:stream:thr-change:app-1",
+            body={
+                "change": s3,
+                "root": r1.keyid,
+                "custodian": "urn:r5e:person:c1",
+                "custodianKey": c1.keyid,
+                "custodianPublicKey": c1.pub_obj(),
+            },
+            captured_at="2026-12-03T11:00:01Z",
+        )
+        # Under R_3 (threshold=2), both r1 & r2 vouch for sealer so pre-change seal qualifies (A6 §4.4)
+        b.add_record(
+            kind_path=ENDORSEMENT_KIND,
+            signers=[r1, r2],
+            stream="urn:r5e:stream:thr-change:grants",
+            body={
+                "subject": sealer.keyid,
+                "kinds": [EPOCH_SEAL_KIND],
+                "mayEndorse": False,
+                "notBefore": "2026-12-03T11:05:00Z",
+                "notAfter": "2027-12-03T11:05:00Z",
+            },
+            captured_at="2026-12-03T11:05:00Z",
+        )
+        # Under R_3 (threshold=2), L0 with stray non-member co-signer MUST fail with no_standing
+        l0_stray = b.add_record(
+            kind_path=ENDORSEMENT_KIND,
+            signers=[r1, r2, stranger],
+            stream="urn:r5e:stream:thr-change:grants",
+            body={
+                "subject": worker.keyid,
+                "kinds": [OBS_KIND],
+                "mayEndorse": False,
+                "notBefore": "2026-12-03T11:10:00Z",
+                "notAfter": "2027-12-03T11:10:00Z",
+            },
+            captured_at="2026-12-03T11:10:00Z",
+        )
+        # Under R_3 (threshold=2), direct solo-root revocation dated >= S_3 -> ended (or quorum_not_met if R_2 not matching)
+        rev_solo = b.add_record(
+            kind_path=REVOCATION_KIND,
+            signers=[r1],
+            stream="urn:r5e:stream:thr-change:revs",
+            body={"target": l0_sealed, "reason": "solo-attempt"},
+            captured_at="2026-12-03T11:15:00Z",
+        )
+        # Under R_3 (threshold=2), direct root revocation with stray co-signer -> no_standing about stranger
+        rev_stray = b.add_record(
+            kind_path=REVOCATION_KIND,
+            signers=[r1, r2, stranger],
+            stream="urn:r5e:stream:thr-change:revs",
+            body={"target": l0_sealed, "reason": "stray-attempt"},
+            captured_at="2026-12-03T11:16:00Z",
+        )
+
+        rep = verify_provenance_bundle(
+            b.bundle(), trusted_chain=dep, trusted_publishers=[f"{pub.keyid}=r5e.io"]
+        )
+        self.assertEqual(_find(rep, subject=s3, check="start")["result"], "ok")
+        self.assertEqual(_find(rep, subject=l0_sealed, check="authority")["result"], "ok")
+        f_unsealed = _find(rep, subject=l0_unsealed, check="authority")
+        self.assertEqual(f_unsealed["result"], "incomplete")
+        self.assertEqual(f_unsealed["code"], "time_rests_on_the_signer")
+        self.assertEqual(f_unsealed["about"], s3)
+        f_stray = _find(rep, subject=l0_stray, check="authority")
+        self.assertEqual(f_stray["result"], "failed")
+        self.assertEqual(f_stray["code"], "no_standing")
+        self.assertEqual(f_stray["about"], stranger.keyid)
+        f_rev_solo = _find(rep, subject=rev_solo, check="authority")
+        self.assertEqual(f_rev_solo["result"], "failed")
+        self.assertEqual(f_rev_solo["code"], "ended")
+        self.assertEqual(f_rev_solo["about"], s3)
+        f_rev_stray = _find(rep, subject=rev_stray, check="authority")
+        self.assertEqual(f_rev_stray["result"], "failed")
+        self.assertEqual(f_rev_stray["code"], "no_standing")
+        self.assertEqual(f_rev_stray["about"], stranger.keyid)
+
+    def test_dropped_alg_es384_wrong_roles_and_cross_suite_citation(self) -> None:
+        self._require_sha384_bundled_defs()
+        pub = MlDsa87Signer(50)
+        es384 = Es384Signer(51)
+        ed = _DroppedEd25519Signer(52)
+        mldsa = MlDsa87Signer(53)
+
+        b = _Cnsa2Builder("roles-cite")
+        b.finalize_profile(
+            issuer_keys=[pub.keyid, es384.keyid, ed.keyid, mldsa.keyid],
+            sealer_keys=[mldsa.keyid],
+        )
+        # 1. Dropped ed25519 signing Observation -> Layer 1 unsupported_algorithm, Layer 2 body ok!
+        obs_blob = b.add_blob(b"role test payload")
+        rec_ed = b.add_record(
+            kind_path=OBS_KIND,
+            signers=[ed],
+            stream="urn:r5e:stream:roles-cite:ed",
+            body={"topic": "role.ed25519", "contentRefs": [obs_blob]},
+        )
+        # 2. es384 signing Observation -> Layer 1 algorithm_not_allowed_for_role
+        rec_es_obs = b.add_record(
+            kind_path=OBS_KIND,
+            signers=[es384],
+            stream="urn:r5e:stream:roles-cite:es",
+            body={"topic": "role.es384", "contentRefs": [obs_blob]},
+        )
+        # 3. Endorsement with es384 subject -> Layer 2 body algorithm_not_allowed_for_role
+        rec_es_subj = b.add_record(
+            kind_path=ENDORSEMENT_KIND,
+            signers=[mldsa],
+            stream="urn:r5e:stream:roles-cite:grants",
+            body={
+                "subject": es384.keyid,
+                "kinds": [OBS_KIND],
+                "mayEndorse": False,
+                "notBefore": "2026-12-03T10:00:00Z",
+                "notAfter": "2027-12-03T10:00:00Z",
+            },
+        )
+        # 4. Badge with es384 subject -> Layer 1 & Layer 2 algorithm_not_allowed_for_role
+        rec_es_badge = b.add_record(
+            kind_path=BADGE_KIND,
+            signers=[mldsa, es384],
+            stream="urn:r5e:stream:roles-cite:badges",
+            body={
+                "subject": es384.keyid,
+                "subjectKey": es384.pub_obj(),
+                "holder": "workload",
+                "kinds": [OBS_KIND],
+                "notBefore": "2026-12-03T10:00:00Z",
+                "notAfter": "2027-12-03T10:00:00Z",
+                "parent": rec_es_subj,
+            },
+        )
+        # 5. Checkpoint with typed cross-suite citation to legacy sha256 head
+        seal_ref = b.add_epoch_seal(
+            sealer=mldsa,
+            sealed_stream="urn:r5e:stream:roles-cite:ed",
+            events=[rec_ed],
+        )
+        old_chain = "evidence:sha256:" + ("a" * 64)
+        old_root = "sha256:" + ("b" * 64)
+        cp_ref = b.add_record(
+            kind_path=CHECKPOINT_KIND,
+            signers=[mldsa],
+            stream="urn:r5e:stream:roles-cite:checkpoints",
+            body={
+                "seals": [seal_ref],
+                "crossSuiteCitations": [
+                    {
+                        "suite": "r5e.suite/legacy-v2-sha256",
+                        "chain": old_chain,
+                        "stream": "urn:r5e:stream:legacy:work",
+                        "treeSize": 42,
+                        "root": old_root,
+                    }
+                ],
+            },
+        )
+        b.checkpoints.append(cp_ref)
+
+        rep = verify_provenance_bundle(b.bundle(), trusted_profiles=[b.profile_ref])
+        self.assertEqual(_find(rep, subject=rec_ed, check="signature")["code"], "unsupported_algorithm")
+        self.assertEqual(_find(rep, subject=rec_ed, check="body")["result"], "ok")
+        self.assertEqual(
+            _find(rep, subject=rec_es_obs, check="signature")["code"],
+            "algorithm_not_allowed_for_role",
+        )
+        self.assertEqual(
+            _find(rep, subject=rec_es_subj, check="body")["code"],
+            "algorithm_not_allowed_for_role",
+        )
+        self.assertEqual(
+            _find(rep, subject=rec_es_badge, check="body")["code"],
+            "algorithm_not_allowed_for_role",
+        )
+        self.assertEqual(_find(rep, subject=cp_ref, check="body")["result"], "ok")
+        cs_findings = _find_all(rep, subject=cp_ref, check="cross_suite_citation")
+        self.assertEqual(len(cs_findings), 1)
+        self.assertEqual(cs_findings[0]["layer"], 3)
+        self.assertEqual(cs_findings[0]["result"], "incomplete")
+        self.assertEqual(cs_findings[0]["code"], "cross_suite_membership_unchecked")
+        self.assertEqual(cs_findings[0]["about"], f"chain:{old_chain}/{old_root}")
+
+    def test_default_cli_rejects_legacy_block0_while_opt_in_profile_still_verifies(self) -> None:
+        genesis_path = (
+            Path(__file__).resolve().parent.parent / "genesis" / "r5e-api" / "block-0-r5e-api.json"
+        )
+
+        def run_cli(argv: list[str]) -> tuple[int, bytes, str]:
+            out_buf = io.BytesIO()
+            err_buf = io.StringIO()
+
+            class _StdOut:
+                buffer = out_buf
+
+            with patch("sys.stdout", _StdOut()), patch("sys.stderr", err_buf):
+                code = cli_main(argv)
+            return code, out_buf.getvalue(), err_buf.getvalue()
+
+        # Default (cnsa2-v1): MUST fail closed with zero silent legacy fallback!
+        code_def, out_def, err_def = run_cli([str(genesis_path)])
+        self.assertEqual(err_def, "")
+        self.assertEqual(code_def, 1)
+        rep_def = json.loads(out_def.decode("utf-8"))
+        self.assertGreater(rep_def["summary"]["failed"], 0)
+
+        # Explicit opt-in historical profile `--profile r5e-api` still verifies archived Block 0!
+        code_leg, out_leg, err_leg = run_cli([str(genesis_path), "--profile", "r5e-api"])
+        self.assertEqual(err_leg, "")
+        self.assertEqual(code_leg, 0)
+        self.assertEqual(
+            hashlib.sha256(out_leg).hexdigest(),
+            "c379ee8e555219daad6e2e0c3c7cf2ab0009a2823ea6f75eb914aaef3365d9ed",
+        )
+        self.assertEqual(LEGACY_V2_SHA256_SUITE.hash_alg, "sha256")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -5,7 +5,10 @@ from __future__ import annotations
 import sys
 
 from .provenance import (
+    DEFAULT_SUITE,
+    LEGACY_V2_SHA256_SUITE,
     ProvenanceInputError,
+    SuiteSpec,
     _validate_reader_options,
     verify_provenance_file,
 )
@@ -57,6 +60,7 @@ def provenance_arguments(
     str | None,
     bool,
     str | None,
+    SuiteSpec,
 ]:
     args = raw_args[1:] if raw_args and raw_args[0] == "provenance" else list(raw_args)
     positional: list[str] = []
@@ -136,7 +140,9 @@ def provenance_arguments(
 
     if len(positional) != 1:
         raise ValueError()
+    suite: SuiteSpec = DEFAULT_SUITE
     if profile == "r5e-api":
+        suite = LEGACY_V2_SHA256_SUITE
         if not trusted_roots:
             if trusted_chain is not None:
                 raise ProvenanceInputError("--chain may not be specified more than once")
@@ -144,7 +150,9 @@ def provenance_arguments(
         if R5E_API_PUBLISHER_PIN not in trusted_publishers:
             trusted_publishers.append(R5E_API_PUBLISHER_PIN)
     resolved_roots = trusted_roots if (trusted_roots or establish_authority) else None
-    _validate_reader_options(resolved_roots, trusted_chain, min_start_seq, trusted_publishers)
+    _validate_reader_options(
+        resolved_roots, trusted_chain, min_start_seq, trusted_publishers, suite=suite
+    )
     return (
         positional[0],
         trusted_profiles,
@@ -155,6 +163,7 @@ def provenance_arguments(
         definitions_dir,
         allow_incomplete,
         report_out,
+        suite,
     )
 
 
@@ -172,6 +181,7 @@ def main(argv: list[str] | None = None) -> int:
                 defs_dir,
                 allow_inc,
                 report_out,
+                suite,
             ) = provenance_arguments(raw_args)
         except ProvenanceInputError:
             raise
@@ -187,6 +197,7 @@ def main(argv: list[str] | None = None) -> int:
             min_start_seq=min_seq,
             definitions_dir=defs_dir,
             allow_incomplete=allow_inc,
+            suite=suite,
         )
         if report_out is not None:
             try:
