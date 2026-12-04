@@ -30,6 +30,7 @@ DSSE_PAYLOAD_TYPE = "application/vnd.r5e.provenance-evidence+json;v=2"
 DEFINITION_PUBLISHED_KIND = "provenance.r5e.io/v2/DefinitionPublished"
 EPOCH_SEAL_KIND = "provenance.r5e.io/v2/EpochSeal"
 CHECKPOINT_KIND = "provenance.r5e.io/v2/Checkpoint"
+CHECKPOINT_CROSS_SUITE_EXEMPT_FIELDS = frozenset({"chain", "root", "seal"})
 PRINCIPAL_KIND = "provenance.r5e.io/v2/Principal"
 SUCCESSION_KIND = "provenance.r5e.io/v2/Succession"
 ENDORSEMENT_KIND = "provenance.r5e.io/v2/Endorsement"
@@ -1282,8 +1283,8 @@ def validate_body_against_schema(
     parent_obj: dict[str, Any] | None = None,
     *,
     suite: SuiteSpec = DEFAULT_SUITE,
-    skip_suite_pattern_check: bool = False,
-    exempt_child_props: frozenset[str] = frozenset(),
+    exempt_citation_array_prop: str | None = None,
+    exempt_scalar_depth: int = 0,
 ) -> bool:
     """Validate `value` against a pre-validated §2.8/§2.9 schema node."""
     types = _node_types(node)
@@ -1301,7 +1302,7 @@ def validate_body_against_schema(
             regex = re.compile(translate_regex_anchors(pat).encode("utf-8"))
             if regex.search(value.encode("utf-8")) is None:
                 return False
-            if not skip_suite_pattern_check and not _check_suite_string_pattern(pat, value, suite):
+            if exempt_scalar_depth <= 0 and not _check_suite_string_pattern(pat, value, suite):
                 return False
             if pat == TIMESTAMP_PATTERN and parse_rfc3339_instant(value) is None:
                 return False
@@ -1340,6 +1341,7 @@ def validate_body_against_schema(
             for idx, item in enumerate(value):
                 if any(json_eq(item, prev) for prev in value[:idx]):
                     return False
+        item_exempt_depth = max(0, exempt_scalar_depth - 1)
         if "items" in node and not all(
             validate_body_against_schema(
                 item,
@@ -1347,7 +1349,7 @@ def validate_body_against_schema(
                 signers,
                 None,
                 suite=suite,
-                skip_suite_pattern_check=skip_suite_pattern_check,
+                exempt_scalar_depth=(item_exempt_depth if isinstance(item, dict) else 0),
             )
             for item in value
         ):
@@ -1366,15 +1368,31 @@ def validate_body_against_schema(
         if node.get("additionalProperties") is False and not all(k in props for k in value):
             return False
         for k, subnode in props.items():
-            if k in value and not validate_body_against_schema(
-                value[k],
-                subnode,
-                signers,
-                value,
-                suite=suite,
-                skip_suite_pattern_check=skip_suite_pattern_check or (k in exempt_child_props),
-            ):
-                return False
+            if k in value:
+                prop_val = value[k]
+                if (
+                    exempt_citation_array_prop is not None
+                    and k == exempt_citation_array_prop
+                    and isinstance(prop_val, list)
+                ):
+                    child_exempt_depth = 2
+                elif (
+                    exempt_scalar_depth == 1
+                    and k in CHECKPOINT_CROSS_SUITE_EXEMPT_FIELDS
+                    and type(prop_val) is str
+                ):
+                    child_exempt_depth = 1
+                else:
+                    child_exempt_depth = 0
+                if not validate_body_against_schema(
+                    prop_val,
+                    subnode,
+                    signers,
+                    value,
+                    suite=suite,
+                    exempt_scalar_depth=child_exempt_depth,
+                ):
+                    return False
         if "values" in node:
             val_node = node["values"]
             for k, val in value.items():
@@ -1384,7 +1402,6 @@ def validate_body_against_schema(
                     signers,
                     None,
                     suite=suite,
-                    skip_suite_pattern_check=skip_suite_pattern_check,
                 ):
                     return False
         if "nonEmpty" in node:
@@ -2128,10 +2145,12 @@ def verify_provenance_bundle(
                         sig_count_ok = 1 <= len(rec.signers) <= 16
                     else:
                         sig_count_ok = len(rec.signers) == parsed_def.signatures
-                exempt_props = (
-                    frozenset({"crossSuiteCitations"})
-                    if kind_path == CHECKPOINT_KIND
-                    else frozenset()
+                exempt_citation_prop = (
+                    "crossSuiteCitations"
+                    if parsed_def is not None
+                    and parsed_def.kind == CHECKPOINT_KIND
+                    and kind_path == CHECKPOINT_KIND
+                    else None
                 )
                 if parsed_def is None:
                     body_result_by_ref[rec_ref] = "incomplete"
@@ -2159,7 +2178,7 @@ def verify_provenance_bundle(
                     parsed_def.schema,
                     rec.signers,
                     suite=active_suite,
-                    exempt_child_props=exempt_props,
+                    exempt_citation_array_prop=exempt_citation_prop,
                 ):
                     findings.append(
                         _finding(2, rec_ref, "body", "failed", "body_does_not_match_definition")

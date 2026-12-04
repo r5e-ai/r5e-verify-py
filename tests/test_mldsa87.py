@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import unittest
+from pathlib import Path
 from typing import Any, cast
 
 from r5e_verify.mldsa87 import (
@@ -22,8 +25,16 @@ from r5e_verify.mldsa87 import (
     _ntt_inv,
     is_admissible_mldsa87_public_key,
     verify_mldsa87,
+    verify_mldsa87_mu,
 )
 from tests._mldsa87_test_signer import MlDsa87TestKey
+
+VECTORS_ROOT = Path(
+    os.environ.get(
+        "R5E_PROVENANCE_VECTORS_DIR",
+        str(Path(__file__).resolve().parent.parent.parent / "r5e-spec"),
+    )
+)
 
 
 def _encode_z0_first_coeff(sig: bytearray, z_val: int) -> None:
@@ -104,6 +115,10 @@ class MlDsa87VerifierTests(unittest.TestCase):
         self.assertFalse(verify_mldsa87(bad_input, self.msg, self.sig))
         self.assertFalse(verify_mldsa87(self.key.pk, bad_input, self.sig))
         self.assertFalse(verify_mldsa87(self.key.pk, self.msg, bad_input))
+        self.assertFalse(verify_mldsa87_mu(bad_input, b"\x00" * 64, self.sig))
+        self.assertFalse(verify_mldsa87_mu(self.key.pk, b"\x00" * 63, self.sig))
+        self.assertFalse(verify_mldsa87_mu(self.key.pk, b"\x00" * 65, self.sig))
+        self.assertFalse(verify_mldsa87_mu(self.key.pk, bad_input, self.sig))
 
     def test_z_infinity_norm_bounds(self) -> None:
         # Strict ||z||_inf < gamma1 - beta: exact +/- Z_BOUND and extremes MUST be rejected.
@@ -162,6 +177,59 @@ class MlDsa87VerifierTests(unittest.TestCase):
         mut = bytearray(self.sig)
         mut[hint_off:] = y
         self.assertFalse(verify_mldsa87(self.key.pk, self.msg, bytes(mut)))
+
+    def test_upstream_nist_acvp_ml_dsa_87_sigver_vectors(self) -> None:
+        """Verify all 30 verbatim upstream NIST ACVP ML-DSA-87 sigVer vectors (FIPS 204)."""
+        acvp_path = VECTORS_ROOT / "vectors" / "nist-acvp-ml-dsa-87-sigver.json"
+        self.assertTrue(acvp_path.is_file(), f"missing {acvp_path}")
+        doc = json.loads(acvp_path.read_text("utf-8"))
+        self.assertEqual(doc["algorithm"], "ML-DSA")
+        self.assertEqual(doc["mode"], "sigVer")
+        self.assertEqual(doc["revision"], "FIPS204")
+        self.assertEqual(doc["parameterSet"], "ML-DSA-87")
+        self.assertEqual(doc["provenance"]["release"], "RELEASE/v1.1.0.44")
+        self.assertEqual(
+            doc["provenance"]["commit"],
+            "c719d09ba78c58c8a2083f0967c23fafb2e088bc",
+        )
+
+        total = 0
+        expected_pass = 0
+        expected_fail = 0
+        for group in doc["testGroups"]:
+            tg_id = group["tgId"]
+            ext_mu = group["externalMu"]
+            sig_iface = group["signatureInterface"]
+            for tc in group["tests"]:
+                tc_id = tc["tcId"]
+                total += 1
+                expected = bool(tc["testPassed"])
+                if expected:
+                    expected_pass += 1
+                else:
+                    expected_fail += 1
+                with self.subTest(tgId=tg_id, tcId=tc_id, expected=expected):
+                    pk = bytes.fromhex(tc["pk"])
+                    sig = bytes.fromhex(tc["signature"])
+                    if ext_mu:
+                        self.assertEqual(sig_iface, "internal")
+                        mu = bytes.fromhex(tc["mu"])
+                        actual = verify_mldsa87_mu(pk, mu, sig)
+                    else:
+                        self.assertEqual(sig_iface, "external")
+                        self.assertEqual(group["preHash"], "pure")
+                        msg = bytes.fromhex(tc["message"])
+                        ctx = bytes.fromhex(tc.get("context", ""))
+                        actual = verify_mldsa87(pk, msg, sig, ctx)
+                    self.assertEqual(
+                        actual,
+                        expected,
+                        f"ACVP tgId={tg_id} tcId={tc_id} ({tc.get('reason', '')})",
+                    )
+
+        self.assertEqual(total, 30)
+        self.assertEqual(expected_pass, 6)
+        self.assertEqual(expected_fail, 24)
 
 
 if __name__ == "__main__":

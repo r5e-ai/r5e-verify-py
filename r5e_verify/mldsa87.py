@@ -268,17 +268,22 @@ def is_admissible_mldsa87_public_key(pub: bytes) -> bool:
     return isinstance(pub, (bytes, bytearray)) and len(pub) == PUBLIC_KEY_BYTES
 
 
-def verify_mldsa87_internal(pk: bytes, m_prime: bytes, sig: bytes) -> bool:
-    """FIPS 204 Algorithm 8: ML-DSA.Verify_internal(pk, M', sigma) for ML-DSA-87."""
+def verify_mldsa87_mu(pk: bytes, mu: bytes, sig: bytes) -> bool:
+    """FIPS 204 Algorithm 8 (external-mu step): verify ML-DSA-87 signature against 64-byte mu."""
     if (
         not isinstance(pk, (bytes, bytearray))
-        or not isinstance(m_prime, (bytes, bytearray))
+        or not isinstance(mu, (bytes, bytearray))
         or not isinstance(sig, (bytes, bytearray))
     ):
         return False
     pk_bytes = bytes(pk)
+    mu_bytes = bytes(mu)
     sig_bytes = bytes(sig)
-    if len(pk_bytes) != PUBLIC_KEY_BYTES or len(sig_bytes) != SIGNATURE_BYTES:
+    if (
+        len(pk_bytes) != PUBLIC_KEY_BYTES
+        or len(mu_bytes) != 64
+        or len(sig_bytes) != SIGNATURE_BYTES
+    ):
         return False
 
     decoded_sig = _sig_decode(sig_bytes)
@@ -295,8 +300,6 @@ def verify_mldsa87_internal(pk: bytes, m_prime: bytes, sig: bytes) -> bool:
 
     rho, t1 = _pk_decode(pk_bytes)
     a_hat = _expand_a(rho)
-    tr = hashlib.shake_256(pk_bytes).digest(64)
-    mu = hashlib.shake_256(tr + bytes(m_prime)).digest(64)
     c_poly = _sample_in_ball(c_tilde)
 
     c_hat = _ntt(c_poly)
@@ -317,8 +320,24 @@ def verify_mldsa87_internal(pk: bytes, m_prime: bytes, sig: bytes) -> bool:
         w_approx.append(_ntt_inv(w_hat_r))
 
     w1_bytes = _use_hint_encode_w1(h, w_approx)
-    c_tilde_prime = hashlib.shake_256(mu + w1_bytes).digest(LAMBDA_BYTES)
+    c_tilde_prime = hashlib.shake_256(mu_bytes + w1_bytes).digest(LAMBDA_BYTES)
     return hmac.compare_digest(c_tilde, c_tilde_prime)
+
+
+def verify_mldsa87_internal(pk: bytes, m_prime: bytes, sig: bytes) -> bool:
+    """FIPS 204 Algorithm 8: ML-DSA.Verify_internal(pk, M', sigma) for ML-DSA-87."""
+    if (
+        not isinstance(pk, (bytes, bytearray))
+        or not isinstance(m_prime, (bytes, bytearray))
+        or not isinstance(sig, (bytes, bytearray))
+    ):
+        return False
+    pk_bytes = bytes(pk)
+    if len(pk_bytes) != PUBLIC_KEY_BYTES:
+        return False
+    tr = hashlib.shake_256(pk_bytes).digest(64)
+    mu = hashlib.shake_256(tr + bytes(m_prime)).digest(64)
+    return verify_mldsa87_mu(pk_bytes, mu, sig)
 
 
 def verify_mldsa87(pk: bytes, message: bytes, sig: bytes, ctx: bytes = b"") -> bool:

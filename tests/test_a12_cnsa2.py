@@ -970,6 +970,172 @@ class A12RatifiedRulesTests(unittest.TestCase):
         self.assertEqual(cs_findings[0]["code"], "cross_suite_membership_unchecked")
         self.assertEqual(cs_findings[0]["about"], f"chain:{old_chain}/{old_root}")
 
+    def test_cross_suite_foreign_hash_exception_strictly_scoped_to_checkpoint(self) -> None:
+        self._require_sha384_bundled_defs()
+        pub = MlDsa87Signer(60)
+        worker = MlDsa87Signer(61)
+        custom_kind = "example.com/v1/CustomCite"
+        nested_kind = "example.com/v1/NestedCite"
+        citation_item_schema = {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["suite", "chain", "stream", "treeSize", "root"],
+            "properties": {
+                "suite": {"type": "string", "pattern": "^[a-z0-9][a-z0-9.-]*/[a-z0-9][a-z0-9-]*$"},
+                "chain": {"type": "string", "pattern": "^evidence:[a-z0-9-]+:[0-9a-f]+$"},
+                "stream": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9+.-]*:[^\\s]+$"},
+                "treeSize": {"type": "integer", "minimum": 1},
+                "root": {"type": "string", "pattern": "^[a-z0-9-]+:[0-9a-f]+$"},
+                "seal": {"type": "string", "pattern": "^evidence:[a-z0-9-]+:[0-9a-f]+$"},
+            },
+        }
+        custom_def = {
+            "format": "r5e.kind-definition/v1",
+            "kind": custom_kind,
+            "description": "Custom extension kind declaring a top-level crossSuiteCitations property.",
+            "substrate": "event",
+            "naming": {"mode": "content"},
+            "signatures": 1,
+            "requiresAuthority": False,
+            "conformsTo": [],
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["crossSuiteCitations"],
+                "properties": {
+                    "crossSuiteCitations": {
+                        "type": "array",
+                        "items": citation_item_schema,
+                    }
+                },
+            },
+        }
+        nested_def = {
+            "format": "r5e.kind-definition/v1",
+            "kind": nested_kind,
+            "description": "Custom extension kind declaring a nested crossSuiteCitations property.",
+            "substrate": "event",
+            "naming": {"mode": "content"},
+            "signatures": 1,
+            "requiresAuthority": False,
+            "conformsTo": [],
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["nested"],
+                "properties": {
+                    "nested": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["crossSuiteCitations"],
+                        "properties": {
+                            "crossSuiteCitations": {
+                                "type": "array",
+                                "items": citation_item_schema,
+                            }
+                        },
+                    }
+                },
+            },
+        }
+
+        b = _Cnsa2Builder("cite-scope")
+        custom_def_ref = b.add_json_blob(custom_def)
+        nested_def_ref = b.add_json_blob(nested_def)
+        b.defs_index[custom_kind] = custom_def_ref
+        b.defs_index[nested_kind] = nested_def_ref
+        b.finalize_profile(issuer_keys=[pub.keyid, worker.keyid], sealer_keys=[worker.keyid])
+        b.add_publication(pub)
+
+        old_chain = "evidence:sha256:" + ("1" * 64)
+        old_root = "sha256:" + ("2" * 64)
+        old_seal = "evidence:sha256:" + ("3" * 64)
+        sha384_chain = "evidence:sha384:" + ("4" * 96)
+        sha384_root = "sha384:" + ("5" * 96)
+
+        legacy_citation = {
+            "suite": "r5e.suite/v2-sha256",
+            "chain": old_chain,
+            "stream": "urn:r5e:stream:legacy:work",
+            "treeSize": 7,
+            "root": old_root,
+            "seal": old_seal,
+        }
+        cnsa2_citation = {
+            "suite": "r5e.suite/cnsa2-v1",
+            "chain": sha384_chain,
+            "stream": "urn:r5e:stream:peer:work",
+            "treeSize": 9,
+            "root": sha384_root,
+        }
+
+        # 1. Custom kind with top-level crossSuiteCitations holding sha256 -> MUST fail body
+        rec_custom_sha256 = b.add_record(
+            kind_path=custom_kind,
+            signers=[worker],
+            stream="urn:r5e:stream:cite-scope:custom",
+            body={"crossSuiteCitations": [legacy_citation]},
+        )
+        # 2. Custom kind with sha384 -> passes body, emits ZERO cross_suite_citation findings
+        rec_custom_sha384 = b.add_record(
+            kind_path=custom_kind,
+            signers=[worker],
+            stream="urn:r5e:stream:cite-scope:custom",
+            body={"crossSuiteCitations": [cnsa2_citation]},
+        )
+        # 3. Custom kind with nested crossSuiteCitations holding sha256 -> MUST fail body
+        rec_nested_sha256 = b.add_record(
+            kind_path=nested_kind,
+            signers=[worker],
+            stream="urn:r5e:stream:cite-scope:nested",
+            body={"nested": {"crossSuiteCitations": [legacy_citation]}},
+        )
+        # 4. Checkpoint with sha256 in `seals` (outside crossSuiteCitations) -> MUST fail body
+        cp_bad_seal = b.add_record(
+            kind_path=CHECKPOINT_KIND,
+            signers=[worker],
+            stream="urn:r5e:stream:cite-scope:checkpoints",
+            body={"seals": [old_seal]},
+        )
+        # 5. Checkpoint with sha256 only in top-level crossSuiteCitations[*].{chain,root,seal} -> ok
+        valid_seal = b.add_epoch_seal(
+            sealer=worker,
+            sealed_stream="urn:r5e:stream:cite-scope:custom",
+            events=[rec_custom_sha256, rec_custom_sha384],
+        )
+        cp_good = b.add_record(
+            kind_path=CHECKPOINT_KIND,
+            signers=[worker],
+            stream="urn:r5e:stream:cite-scope:checkpoints",
+            body={"seals": [valid_seal], "crossSuiteCitations": [legacy_citation]},
+        )
+
+        rep = verify_provenance_bundle(
+            b.bundle(),
+            trusted_profiles=[b.profile_ref],
+            trusted_publishers=[f"{pub.keyid}=r5e.io", f"{pub.keyid}=example.com"],
+        )
+        self.assertEqual(
+            _find(rep, subject=rec_custom_sha256, check="body")["code"],
+            "body_does_not_match_definition",
+        )
+        self.assertEqual(_find_all(rep, subject=rec_custom_sha256, check="cross_suite_citation"), [])
+        self.assertEqual(_find(rep, subject=rec_custom_sha384, check="body")["result"], "ok")
+        self.assertEqual(_find_all(rep, subject=rec_custom_sha384, check="cross_suite_citation"), [])
+        self.assertEqual(
+            _find(rep, subject=rec_nested_sha256, check="body")["code"],
+            "body_does_not_match_definition",
+        )
+        self.assertEqual(
+            _find(rep, subject=cp_bad_seal, check="body")["code"],
+            "body_does_not_match_definition",
+        )
+        self.assertEqual(_find(rep, subject=cp_good, check="body")["result"], "ok")
+        cp_findings = _find_all(rep, subject=cp_good, check="cross_suite_citation")
+        self.assertEqual(len(cp_findings), 1)
+        self.assertEqual(cp_findings[0]["code"], "cross_suite_membership_unchecked")
+        self.assertEqual(cp_findings[0]["about"], f"chain:{old_chain}/{old_root}")
+
     def test_default_cli_rejects_legacy_block0_while_opt_in_profile_still_verifies(self) -> None:
         genesis_path = (
             Path(__file__).resolve().parent.parent / "genesis" / "r5e-api" / "block-0-r5e-api.json"

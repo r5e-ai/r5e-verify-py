@@ -317,7 +317,7 @@ class ConformanceVectorTests(unittest.TestCase):
         cases_dir = VECTORS_ROOT / "cases"
         self.assertTrue(cases_dir.is_dir(), f"missing {cases_dir}")
         case_dirs = sorted(p for p in cases_dir.iterdir() if p.is_dir())
-        self.assertEqual(len(case_dirs), 64)
+        self.assertEqual(len(case_dirs), 65)
 
         with (
             patch("socket.socket", side_effect=AssertionError("network call forbidden")),
@@ -1600,7 +1600,7 @@ class CliProvenanceTests(unittest.TestCase):
         cases_dir = VECTORS_ROOT / "cases"
         self.assertTrue(cases_dir.is_dir())
         case_dirs = sorted(p for p in cases_dir.iterdir() if p.is_dir())
-        self.assertEqual(len(case_dirs), 64)
+        self.assertEqual(len(case_dirs), 65)
         for cdir in case_dirs:
             with self.subTest(case=cdir.name):
                 meta = json.loads((cdir / "case.json").read_text("utf-8"))
