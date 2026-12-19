@@ -28,6 +28,9 @@ r5e_verify = [
 [tool.basedpyright]
 include = [
     "r5e_verify/cli.py",
+    "r5e_verify/mldsa87.py",
     "r5e_verify/provenance.py",
+    "tests/test_a12_cnsa2.py",
+    "tests/test_mldsa87.py",
     "tests/test_provenance_v2.py",
 ]

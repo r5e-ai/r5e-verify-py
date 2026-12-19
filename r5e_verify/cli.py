@@ -5,7 +5,10 @@ from __future__ import annotations
 import sys
 
 from .provenance import (
+    DEFAULT_SUITE,
+    LEGACY_V2_SHA256_SUITE,
     ProvenanceInputError,
+    SuiteSpec,
     _validate_reader_options,
     verify_provenance_file,
 )
@@ -16,8 +19,9 @@ USAGE = (
     "                                     [--trusted-profile REF]...\n"
     "                                     [--publisher KEYID[=DOMAIN,...]]...\n"
     "                                     [--trusted-publisher KEYID[=DOMAIN,...]]...\n"
-    "                                     [--root KEYID | --trusted-root KEYID]... [--establish-authority]\n"
+    "                                     [--r5e-endorser KEYID]...\n"
     "                                     [--chain REF | --trusted-chain REF] [--min-start-seq N]\n"
+    "                                     [--root KEYID | --trusted-root KEYID]...\n"
     "                                     [--definitions-dir PATH]\n"
     "                                     [--report FILE]\n"
     "                                     [--allow-incomplete]\n"
@@ -35,6 +39,7 @@ _PROVENANCE_VALUE_FLAGS = (
     "--trusted-profile",
     "--trusted-publisher",
     "--publisher",
+    "--r5e-endorser",
     "--trusted-root",
     "--root",
     "--trusted-chain",
@@ -51,18 +56,21 @@ def provenance_arguments(
     str,
     list[str],
     list[str],
+    list[str],
     list[str] | None,
     str | None,
     int | None,
     str | None,
     bool,
     str | None,
+    SuiteSpec,
 ]:
     args = raw_args[1:] if raw_args and raw_args[0] == "provenance" else list(raw_args)
     positional: list[str] = []
     profile: str | None = None
     trusted_profiles: list[str] = []
     trusted_publishers: list[str] = []
+    r5e_endorsers: list[str] = []
     trusted_roots: list[str] = []
     establish_authority = False
     trusted_chain: str | None = None
@@ -87,6 +95,8 @@ def provenance_arguments(
             trusted_profiles.append(value)
         elif flag in ("--trusted-publisher", "--publisher"):
             trusted_publishers.append(value)
+        elif flag == "--r5e-endorser":
+            r5e_endorsers.append(value)
         elif flag in ("--trusted-root", "--root"):
             trusted_roots.append(value)
         elif flag in ("--trusted-chain", "--chain"):
@@ -136,7 +146,9 @@ def provenance_arguments(
 
     if len(positional) != 1:
         raise ValueError()
+    suite: SuiteSpec = DEFAULT_SUITE
     if profile == "r5e-api":
+        suite = LEGACY_V2_SHA256_SUITE
         if not trusted_roots:
             if trusted_chain is not None:
                 raise ProvenanceInputError("--chain may not be specified more than once")
@@ -144,17 +156,26 @@ def provenance_arguments(
         if R5E_API_PUBLISHER_PIN not in trusted_publishers:
             trusted_publishers.append(R5E_API_PUBLISHER_PIN)
     resolved_roots = trusted_roots if (trusted_roots or establish_authority) else None
-    _validate_reader_options(resolved_roots, trusted_chain, min_start_seq, trusted_publishers)
+    _validate_reader_options(
+        resolved_roots,
+        trusted_chain,
+        min_start_seq,
+        trusted_publishers,
+        r5e_endorsers,
+        suite=suite,
+    )
     return (
         positional[0],
         trusted_profiles,
         trusted_publishers,
+        r5e_endorsers,
         resolved_roots,
         trusted_chain,
         min_start_seq,
         definitions_dir,
         allow_incomplete,
         report_out,
+        suite,
     )
 
 
@@ -166,12 +187,14 @@ def main(argv: list[str] | None = None) -> int:
                 bundle_path,
                 profiles,
                 publishers,
+                endorsers,
                 roots,
                 chain,
                 min_seq,
                 defs_dir,
                 allow_inc,
                 report_out,
+                suite,
             ) = provenance_arguments(raw_args)
         except ProvenanceInputError:
             raise
@@ -182,11 +205,13 @@ def main(argv: list[str] | None = None) -> int:
             bundle_path,
             trusted_profiles=profiles,
             trusted_publishers=publishers,
+            r5e_endorsers=endorsers,
             trusted_roots=roots,
             trusted_chain=chain,
             min_start_seq=min_seq,
             definitions_dir=defs_dir,
             allow_incomplete=allow_inc,
+            suite=suite,
         )
         if report_out is not None:
             try:

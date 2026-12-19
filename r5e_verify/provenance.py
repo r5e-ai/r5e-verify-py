@@ -17,6 +17,12 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
+from ._linear_regex import LinearRegexError, compile_linear_regex
+from .mldsa87 import is_admissible_mldsa87_public_key, verify_mldsa87
+
+SUITE_CNSA2_V1 = "r5e.suite/cnsa2-v1"
+SUITE_LEGACY_V2_SHA256 = "r5e.suite/legacy-v2-sha256"
+
 PROVENANCE_EXPORT_FORMAT = "r5e.provenance-export/v2"
 PROVENANCE_REPORT_FORMAT = "r5e.provenance-verify-report/v2"
 PROVENANCE_EPOCH_FORMAT = "r5e.provenance-epoch/v2"
@@ -25,6 +31,7 @@ DSSE_PAYLOAD_TYPE = "application/vnd.r5e.provenance-evidence+json;v=2"
 DEFINITION_PUBLISHED_KIND = "provenance.r5e.io/v2/DefinitionPublished"
 EPOCH_SEAL_KIND = "provenance.r5e.io/v2/EpochSeal"
 CHECKPOINT_KIND = "provenance.r5e.io/v2/Checkpoint"
+CHECKPOINT_CROSS_SUITE_EXEMPT_FIELDS = frozenset({"chain", "root", "seal"})
 PRINCIPAL_KIND = "provenance.r5e.io/v2/Principal"
 SUCCESSION_KIND = "provenance.r5e.io/v2/Succession"
 ENDORSEMENT_KIND = "provenance.r5e.io/v2/Endorsement"
@@ -42,6 +49,56 @@ START_STREAM_KINDS: frozenset[str] = frozenset({
     CHAIN_STARTED_KIND,
     DEPLOYMENT_KIND,
     ROOTS_CHANGED_KIND,
+})
+CORE_11_KINDS: frozenset[str] = frozenset({
+    CHAIN_STARTED_KIND,
+    DEPLOYMENT_KIND,
+    ROOTS_CHANGED_KIND,
+    ROOT_CHANGE_APPROVAL_KIND,
+    ENDORSEMENT_KIND,
+    REVOCATION_KIND,
+    SUCCESSION_KIND,
+    BADGE_KIND,
+    EPOCH_SEAL_KIND,
+    CHECKPOINT_KIND,
+    DEFINITION_PUBLISHED_KIND,
+})
+LEGACY_V2_SHA256_BASE_REFS: dict[str, str] = {
+    "core.r5e.io/v1/Artifact": "bytes:sha256:c0245e19bae4ad88907b86a9b714fb5b1d2359b600c6409a676c199d643e4dd4",
+    "core.r5e.io/v1/KindDefinition": "bytes:sha256:c3d3d2feea558830c84b144179bce1ec045011b417e5d80548fd06e801ed3be4",
+    BADGE_KIND: "bytes:sha256:47de1ec5b6251304b14c43433b8208035a40733bfa8daeeb5ca00ba08c08df5f",
+    CHAIN_STARTED_KIND: "bytes:sha256:8a2095f031e761d5dd606fdea9f1d6a5e4ca4c46860c621c2d7a51f3f3c3feb5",
+    CHECKPOINT_KIND: "bytes:sha256:9b8cb0bd2245e80fee471a9fdc1083affd78cad61aaffd3b4a1a238745f8d820",
+    DEFINITION_PUBLISHED_KIND: "bytes:sha256:3e83debc49b46aa26838559d0f33ba0fd225d305b792a20666f05716e0b209c9",
+    DEPLOYMENT_KIND: "bytes:sha256:f1f731b69ef1b43e56f7818ec19f0ba241dcb13e329810b28d5f726da4d11915",
+    "provenance.r5e.io/v2/Disclosure": "bytes:sha256:b6941f90f798d87a63ad1a22520f1e836b7ea69980cecafbe729378740928e68",
+    ENDORSEMENT_KIND: "bytes:sha256:db4c300394eb395309caf0a23fee82eb78486685e52c18ecad47a33ff03ca0b9",
+    EPOCH_SEAL_KIND: "bytes:sha256:b0867d96e6bc35395dc0d78b8514cefe051d986a0f53f843d040918db4a5a5ad",
+    "provenance.r5e.io/v2/ModelCall": "bytes:sha256:5b53d5dfadc42ed6c16fbd8cb1ac8759194240a67639abf2851032e3b44bd93c",
+    "provenance.r5e.io/v2/ModelResponse": "bytes:sha256:147086a8b72c753bbe3c89bf63f3d3796a3b82221fa6165fea861d3a81f4af29",
+    "provenance.r5e.io/v2/Observation": "bytes:sha256:382a10f48f2dd4f202b00c13459bce02bf243177e9f9ea1cfe14272b6542b157",
+    PAYLOAD_DISPOSITION_KIND: "bytes:sha256:6c3afdfa4e5adb47188e5027ed671830a0e399e17705d97653e40cd5a637cce5",
+    "provenance.r5e.io/v2/PolicyDecision": "bytes:sha256:06fa7e3e4188200a1ee7668c544954cdad1e98f0a483e55b0b896d5a4f537ebf",
+    PRINCIPAL_KIND: "bytes:sha256:1c7539a0ae25c2bc1b9175a5a933d2d26122e588d8a210caa6ea6777d9996a01",
+    "provenance.r5e.io/v2/PublishedView": "bytes:sha256:fd0f5356c43c275c61045d537b6b201fea38a154501eab3ec875a2190a0127fd",
+    RETENTION_HOLD_KIND: "bytes:sha256:37d3d08f778c42f62685938e82cf2f0a3d185e574777ac1a83f6a12191c3443c",
+    RETENTION_HOLD_RELEASE_KIND: "bytes:sha256:44e73b344f8c8b70ac5b73873c72dc9a0b35b7da6b2c841f870c3b093d145862",
+    REVOCATION_KIND: "bytes:sha256:04a0eb543161e1d7d45e08e6f838bad52002aa3345a95aa6a19963055311d524",
+    ROOT_CHANGE_APPROVAL_KIND: "bytes:sha256:413277956c0e8e5ffa475a8c74abda264b4537653de2fcea93b3cb37ac4bc8db",
+    ROOTS_CHANGED_KIND: "bytes:sha256:44f32d8799989c7d8eb8afd734a59d8cd186c2b83ccec241d5dbb1eff3a11d98",
+    "provenance.r5e.io/v2/SessionClosed": "bytes:sha256:5feb99a5d12b59e513b61c81b377f215d1b1ad57e939ec159c654894e5f973b7",
+    "provenance.r5e.io/v2/SessionOpened": "bytes:sha256:6d75de43a06d6e425759ef692b9bd5665e72c91ed5b2c2d7b4cb7df6048b4615",
+    SUCCESSION_KIND: "bytes:sha256:f21f17796139f30c78601ac2b6c21b0549455752b3892b17de1c86512b3348a3",
+    "provenance.r5e.io/v2/ToolCall": "bytes:sha256:753c8b79b6ace378f9bc6b899564881c48cbef6c048608a37b1c6f7e4246c975",
+    "provenance.r5e.io/v2/ToolResult": "bytes:sha256:837142723e7ba7e5195fd8ca23352d7cccfc83374d872c4bbae9fb76f3c271a7",
+    "provenance.r5e.io/v2/Verification": "bytes:sha256:c6f76239086b22fe24cd6a311de6a45c17c2bdda4fd68a9d505bf31f92257cb2",
+}
+_AUTH_DEF_EXEMPT_KINDS: frozenset[str] = frozenset({
+    CHAIN_STARTED_KIND,
+    DEPLOYMENT_KIND,
+    ROOTS_CHANGED_KIND,
+    ROOT_CHANGE_APPROVAL_KIND,
+    DEFINITION_PUBLISHED_KIND,
 })
 A5_EXEMPT_KINDS: frozenset[str] = frozenset({
     PRINCIPAL_KIND,
@@ -86,10 +143,12 @@ TIMESTAMP_PATTERN = (
     r"(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$"
 )
 
-BYTES_REF_RE = re.compile(r"\Abytes:sha256:[0-9a-f]{64}\Z")
-EVENT_REF_RE = re.compile(r"\Aevent:sha256:[0-9a-f]{64}\Z")
-EVIDENCE_REF_RE = re.compile(r"\Aevidence:sha256:[0-9a-f]{64}\Z")
+BYTES_REF_RE = re.compile(r"\Abytes:sha384:[0-9a-f]{96}\Z")
+EVENT_REF_RE = re.compile(r"\Aevent:sha384:[0-9a-f]{96}\Z")
+EVIDENCE_REF_RE = re.compile(r"\Aevidence:sha384:[0-9a-f]{96}\Z")
+SHA384_DIGEST_RE = re.compile(r"\Asha384:[0-9a-f]{96}\Z")
 SHA256_DIGEST_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
+_HEX_LOWER_RE = re.compile(r"\A[0-9a-f]+\Z")
 CANDIDATE_START_STREAM_RE = re.compile(r"\Aurn:r5e:stream:[^:]+:start\Z")
 VALID_START_STREAM_RE = re.compile(r"\Aurn:r5e:stream:[a-z0-9][a-z0-9-]*:start\Z")
 DEPLOYMENT_STREAM_RE = re.compile(r"\Aurn:r5e:stream:([a-z0-9][a-z0-9-]*):.+\Z")
@@ -98,6 +157,88 @@ RFC3339_RE = re.compile(
     r"\A([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})"
     r"(?:\.([0-9]+))?(Z|[+-][0-9]{2}:[0-9]{2})\Z"
 )
+
+
+@dataclass(frozen=True)
+class SuiteSpec:
+    """Immutable cryptographic suite parameters governing a verification run."""
+
+    name: str
+    hash_alg: str
+    digest_hex_len: int
+    root_algs: frozenset[str]
+    non_root_algs: frozenset[str]
+    pq_root_algs: frozenset[str]
+    enforce_pq_quorum: bool
+    enforce_r1_quorum: bool
+    require_suite_field: bool
+    bytes_ref_re: re.Pattern[str]
+    event_ref_re: re.Pattern[str]
+    evidence_ref_re: re.Pattern[str]
+    digest_re: re.Pattern[str]
+    key_id_re: re.Pattern[str]
+    exact_ref_re: re.Pattern[str]
+    manifest_member_ref_re: re.Pattern[str]
+
+
+CNSA2_V1_SUITE = SuiteSpec(
+    name=SUITE_CNSA2_V1,
+    hash_alg="sha384",
+    digest_hex_len=96,
+    root_algs=frozenset({"ml-dsa-87", "es384"}),
+    non_root_algs=frozenset({"ml-dsa-87"}),
+    pq_root_algs=frozenset({"ml-dsa-87"}),
+    enforce_pq_quorum=True,
+    enforce_r1_quorum=True,
+    require_suite_field=True,
+    bytes_ref_re=BYTES_REF_RE,
+    event_ref_re=EVENT_REF_RE,
+    evidence_ref_re=EVIDENCE_REF_RE,
+    digest_re=SHA384_DIGEST_RE,
+    key_id_re=re.compile(r"\Akey:[a-z0-9._-]+:sha384:[0-9a-f]{96}\Z"),
+    exact_ref_re=re.compile(r"\A(?:evidence|bytes|event):sha384:[0-9a-f]{96}\Z"),
+    manifest_member_ref_re=re.compile(
+        r"\Abytes:sha384:[0-9a-f]{96}#[a-z0-9.-]+/v[0-9a-z]+/[A-Za-z0-9]+\Z"
+    ),
+)
+
+LEGACY_V2_SHA256_SUITE = SuiteSpec(
+    name=SUITE_LEGACY_V2_SHA256,
+    hash_alg="sha256",
+    digest_hex_len=64,
+    root_algs=frozenset({"ed25519", "es256", "es384"}),
+    non_root_algs=frozenset({"ed25519", "es256", "es384"}),
+    pq_root_algs=frozenset({"ed25519", "es256", "es384"}),
+    enforce_pq_quorum=False,
+    enforce_r1_quorum=False,
+    require_suite_field=False,
+    bytes_ref_re=re.compile(r"\Abytes:sha256:[0-9a-f]{64}\Z"),
+    event_ref_re=re.compile(r"\Aevent:sha256:[0-9a-f]{64}\Z"),
+    evidence_ref_re=re.compile(r"\Aevidence:sha256:[0-9a-f]{64}\Z"),
+    digest_re=SHA256_DIGEST_RE,
+    key_id_re=re.compile(r"\Akey:[a-z0-9-]+:sha256:[0-9a-f]{64}\Z"),
+    exact_ref_re=re.compile(r"\A(?:evidence|bytes|event):sha256:[0-9a-f]{64}\Z"),
+    manifest_member_ref_re=re.compile(
+        r"\Abytes:sha256:[0-9a-f]{64}#[a-z0-9.-]+/v[0-9a-z]+/[A-Za-z0-9]+\Z"
+    ),
+)
+
+DEFAULT_SUITE: SuiteSpec = CNSA2_V1_SUITE
+_SUITES_BY_NAME: dict[str, SuiteSpec] = {
+    SUITE_CNSA2_V1: CNSA2_V1_SUITE,
+    SUITE_LEGACY_V2_SHA256: LEGACY_V2_SHA256_SUITE,
+}
+
+
+def resolve_suite(suite: str | SuiteSpec | None) -> SuiteSpec:
+    if suite is None:
+        return DEFAULT_SUITE
+    if isinstance(suite, SuiteSpec):
+        return suite
+    resolved = _SUITES_BY_NAME.get(suite)
+    if resolved is None:
+        raise ProvenanceInputError(f"unsupported suite profile: {suite!r}")
+    return resolved
 
 _DATA_DIR = Path(__file__).resolve().parent / "provenance_data"
 _NEG_ZERO = object()
@@ -115,6 +256,31 @@ def json_eq(a: Any, b: Any) -> bool:
     if isinstance(a, list):
         return len(a) == len(b) and all(json_eq(x, y) for x, y in zip(a, b, strict=True))
     return a == b
+
+
+def _json_hash_key(v: Any) -> Any:
+    """Return an immutable, type-tagged hashable key matching `json_eq` semantics."""
+    t = type(v)
+    if v is None:
+        return (None,)
+    if t is bool or t is int or t is float or t is str:
+        return (t, v)
+    if t is list:
+        return (list, tuple(_json_hash_key(item) for item in v))
+    if t is dict:
+        return (dict, tuple((k, _json_hash_key(v[k])) for k in sorted(v)))
+    return (t, v)
+
+
+def _all_json_unique(items: list[Any]) -> bool:
+    """Return True iff all elements of `items` are pairwise distinct under `json_eq` in O(N) time."""
+    seen: set[Any] = set()
+    for item in items:
+        key = _json_hash_key(item)
+        if key in seen:
+            return False
+        seen.add(key)
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -291,12 +457,34 @@ def parse_canonical_json(raw: bytes) -> Any:
 # §2.2–§2.6 References, Key IDs, Signatures, PAE, Base64, Merkle, Timestamps
 # ---------------------------------------------------------------------------
 
-def bytes_ref(raw: bytes) -> str:
-    return "bytes:sha256:" + hashlib.sha256(raw).hexdigest()
+def _digest_bytes(raw: bytes, suite: SuiteSpec = DEFAULT_SUITE) -> bytes:
+    if suite.hash_alg == "sha384":
+        return hashlib.sha384(raw).digest()
+    if suite.hash_alg == "sha256":
+        return hashlib.sha256(raw).digest()
+    raise ValueError(f"unsupported hash algorithm: {suite.hash_alg}")
 
 
-def evidence_ref(canonical_payload: bytes) -> str:
-    return "evidence:sha256:" + hashlib.sha256(canonical_payload).hexdigest()
+def bytes_ref(raw: bytes, *, suite: SuiteSpec = DEFAULT_SUITE) -> str:
+    return f"bytes:{suite.hash_alg}:" + _digest_bytes(raw, suite).hex()
+
+
+def evidence_ref(canonical_payload: bytes, *, suite: SuiteSpec = DEFAULT_SUITE) -> str:
+    return f"evidence:{suite.hash_alg}:" + _digest_bytes(canonical_payload, suite).hex()
+
+
+def _key_id_parts(key_id: Any) -> tuple[str, str, str] | None:
+    if type(key_id) is not str or not key_id.startswith("key:"):
+        return None
+    parts = key_id.split(":")
+    if len(parts) != 4:
+        return None
+    return parts[1], parts[2], parts[3]
+
+
+def _key_id_algorithm(key_id: Any) -> str | None:
+    parts = _key_id_parts(key_id)
+    return parts[0] if parts is not None else None
 
 
 def _uvarint(n: int) -> bytes:
@@ -313,11 +501,15 @@ def _uvarint(n: int) -> bytes:
             return bytes(out)
 
 
-def is_admissible_public_key(alg: str, pub: bytes) -> bool:
-    """Check §2.3 public key admissibility before consulting external verification."""
+def is_admissible_public_key(alg: str, pub: bytes, *, suite: SuiteSpec = DEFAULT_SUITE) -> bool:
+    """Check §2.3 / A12 public key admissibility before consulting external verification."""
     if not isinstance(alg, str) or not isinstance(pub, (bytes, bytearray)):
         return False
+    if alg not in (suite.root_algs | suite.non_root_algs):
+        return False
     pub_bytes = bytes(pub)
+    if alg == "ml-dsa-87":
+        return is_admissible_mldsa87_public_key(pub_bytes)
     if alg == "ed25519":
         if len(pub_bytes) != 32:
             return False
@@ -349,12 +541,12 @@ def is_admissible_public_key(alg: str, pub: bytes) -> bool:
     return False
 
 
-def compute_key_id(alg: str, pub: bytes) -> str | None:
-    if not is_admissible_public_key(alg, pub):
+def compute_key_id(alg: str, pub: bytes, *, suite: SuiteSpec = DEFAULT_SUITE) -> str | None:
+    if not is_admissible_public_key(alg, pub, suite=suite):
         return None
     alg_bytes = alg.encode("ascii")
-    digest_hex = hashlib.sha256(_uvarint(len(alg_bytes)) + alg_bytes + bytes(pub)).hexdigest()
-    return f"key:{alg}:sha256:{digest_hex}"
+    digest_hex = _digest_bytes(_uvarint(len(alg_bytes)) + alg_bytes + bytes(pub), suite).hex()
+    return f"key:{alg}:{suite.hash_alg}:{digest_hex}"
 
 
 def dsse_pae(payload_type: str, payload: bytes) -> bytes:
@@ -371,11 +563,20 @@ def dsse_pae(payload_type: str, payload: bytes) -> bytes:
     )
 
 
-def verify_signature(alg: str, pub: bytes, sig: bytes, message: bytes) -> bool:
-    if not is_admissible_public_key(alg, pub):
+def verify_signature(
+    alg: str,
+    pub: bytes,
+    sig: bytes,
+    message: bytes,
+    *,
+    suite: SuiteSpec = DEFAULT_SUITE,
+) -> bool:
+    if not is_admissible_public_key(alg, pub, suite=suite):
         return False
     pub_bytes = bytes(pub)
     sig_bytes = bytes(sig)
+    if alg == "ml-dsa-87":
+        return verify_mldsa87(pub_bytes, message, sig_bytes, ctx=b"")
     if alg == "ed25519":
         if len(sig_bytes) != 64:
             return False
@@ -440,27 +641,29 @@ def decode_strict_base64(s: Any) -> bytes:
     return raw
 
 
-def _merkle_tree_hash(leaves: list[bytes]) -> bytes:
+def _merkle_tree_hash(leaves: list[bytes], suite: SuiteSpec = DEFAULT_SUITE) -> bytes:
     n = len(leaves)
     if n == 0:
-        return hashlib.sha256(b"").digest()
+        return _digest_bytes(b"", suite)
     if n == 1:
-        return hashlib.sha256(b"\x00" + leaves[0]).digest()
+        return _digest_bytes(b"\x00" + leaves[0], suite)
     k = 1 << ((n - 1).bit_length() - 1)
-    return hashlib.sha256(
-        b"\x01" + _merkle_tree_hash(leaves[:k]) + _merkle_tree_hash(leaves[k:])
-    ).digest()
+    return _digest_bytes(
+        b"\x01" + _merkle_tree_hash(leaves[:k], suite) + _merkle_tree_hash(leaves[k:], suite),
+        suite,
+    )
 
 
-def merkle_root_for_events(event_refs: list[str]) -> str:
+def merkle_root_for_events(event_refs: list[str], *, suite: SuiteSpec = DEFAULT_SUITE) -> str:
     if not event_refs:
         raise ValueError("epoch manifest events cannot be empty")
+    prefix = f"evidence:{suite.hash_alg}:"
     leaves: list[bytes] = []
     for ref in event_refs:
-        if not isinstance(ref, str) or not EVIDENCE_REF_RE.match(ref):
+        if not isinstance(ref, str) or not suite.evidence_ref_re.match(ref):
             raise ValueError(f"invalid evidence reference: {ref}")
-        leaves.append(bytes.fromhex(ref[len("evidence:sha256:") :]))
-    return "sha256:" + _merkle_tree_hash(leaves).hex()
+        leaves.append(bytes.fromhex(ref[len(prefix) :]))
+    return f"{suite.hash_alg}:" + _merkle_tree_hash(leaves, suite).hex()
 
 
 def verify_merkle_inclusion(
@@ -469,6 +672,8 @@ def verify_merkle_inclusion(
     tree_size: int,
     siblings: list[str],
     expected_root: Any,
+    *,
+    suite: SuiteSpec = DEFAULT_SUITE,
 ) -> bool:
     """Verify an RFC 9162 §2.1.3.2 inclusion proof, requiring every sibling to be used."""
     if (
@@ -478,39 +683,41 @@ def verify_merkle_inclusion(
         or index < 0
         or index >= tree_size
         or not isinstance(record_ref, str)
-        or not EVIDENCE_REF_RE.match(record_ref)
+        or not suite.evidence_ref_re.match(record_ref)
         or not isinstance(expected_root, str)
-        or not SHA256_DIGEST_RE.match(expected_root)
+        or not suite.digest_re.match(expected_root)
         or not isinstance(siblings, list)
     ):
         return False
 
+    digest_prefix = f"{suite.hash_alg}:"
+    ev_prefix = f"evidence:{suite.hash_alg}:"
     sib_digests: list[bytes] = []
     for s in siblings:
-        if not isinstance(s, str) or not SHA256_DIGEST_RE.match(s):
+        if not isinstance(s, str) or not suite.digest_re.match(s):
             return False
-        sib_digests.append(bytes.fromhex(s[len("sha256:") :]))
+        sib_digests.append(bytes.fromhex(s[len(digest_prefix) :]))
 
-    leaf = bytes.fromhex(record_ref[len("evidence:sha256:") :])
+    leaf = bytes.fromhex(record_ref[len(ev_prefix) :])
     fn = index
     sn = tree_size - 1
-    r = hashlib.sha256(b"\x00" + leaf).digest()
+    r = _digest_bytes(b"\x00" + leaf, suite)
     for p in sib_digests:
         if sn == 0:
             return False
         if (fn & 1) == 1 or fn == sn:
-            r = hashlib.sha256(b"\x01" + p + r).digest()
+            r = _digest_bytes(b"\x01" + p + r, suite)
             while (fn & 1) == 0:
                 fn >>= 1
                 sn >>= 1
         else:
-            r = hashlib.sha256(b"\x01" + r + p).digest()
+            r = _digest_bytes(b"\x01" + r + p, suite)
         fn >>= 1
         sn >>= 1
 
     if sn != 0:
         return False
-    return ("sha256:" + r.hex()) == expected_root
+    return (digest_prefix + r.hex()) == expected_root
 
 
 def parse_rfc3339_instant(value: Any) -> tuple[int, str] | None:
@@ -630,10 +837,93 @@ def _matches_wire_type(v: Any, t: str) -> bool:
     return False
 
 
+_SUITE_BYTES_PATTERNS = frozenset({
+    r"^bytes:[a-z0-9-]+:[0-9a-f]+$",
+    r"^bytes:sha256:[0-9a-f]{64}$",
+})
+_SUITE_EVIDENCE_PATTERNS = frozenset({
+    r"^evidence:[a-z0-9-]+:[0-9a-f]+$",
+    r"^evidence:sha256:[0-9a-f]{64}$",
+})
+_SUITE_EVENT_PATTERNS = frozenset({
+    r"^event:[a-z0-9-]+:[0-9a-f]+$",
+    r"^event:sha256:[0-9a-f]{64}$",
+})
+_SUITE_EXACT_REF_PATTERNS = frozenset({
+    r"^(?:evidence|bytes|event):[a-z0-9-]+:[0-9a-f]+$",
+    r"^(evidence|bytes|event):[a-z0-9-]+:[0-9a-f]+$",
+    r"^(?:bytes|evidence|event):[a-z0-9-]+:[0-9a-f]+$",
+    r"^(bytes|evidence|event):[a-z0-9-]+:[0-9a-f]+$",
+    r"^(?:evidence|bytes|event):sha256:[0-9a-f]{64}$",
+    r"^(evidence|bytes|event):sha256:[0-9a-f]{64}$",
+})
+_SUITE_MANIFEST_MEMBER_PATTERNS = frozenset({
+    r"^bytes:[a-z0-9-]+:[0-9a-f]+#[a-z0-9.-]+/v[0-9a-z]+/[A-Za-z0-9]+$",
+    r"^bytes:sha256:[0-9a-f]{64}#[a-z0-9.-]+/v[0-9a-z]+/[A-Za-z0-9]+$",
+})
+_SUITE_KEY_ID_PATTERNS = frozenset({
+    r"^key:[a-z0-9-]+:[a-z0-9-]+:[0-9a-f]+$",
+    r"^key:[a-z0-9._-]+:[a-z0-9-]+:[0-9a-f]+$",
+    r"^key:[a-z0-9-]+:sha256:[0-9a-f]{64}$",
+    r"^key:[a-z0-9._-]+:sha256:[0-9a-f]{64}$",
+})
+_SUITE_DIGEST_PATTERNS = frozenset({
+    r"^[a-z0-9-]+:[0-9a-f]+$",
+    r"^sha256:[0-9a-f]{64}$",
+})
+
+
+_ANY_TYPED_REF_RE = re.compile(r"\A(?:bytes|evidence|event):([a-z0-9-]+):([0-9a-f]+)(?:#.*)?\Z")
+_ANY_CROSS_CHAIN_REF_RE = re.compile(
+    r"\Achain:evidence:([a-z0-9-]+):([0-9a-f]+)/(?:bytes|evidence|event):([a-z0-9-]+):([0-9a-f]+)\Z"
+)
+_ANY_KEY_ID_RE = re.compile(r"\Akey:[a-z0-9._-]+:[a-z0-9-]+:[0-9a-f]+\Z")
+_ANY_KNOWN_DIGEST_RE = re.compile(
+    r"\A(?:sha1|md5|sha256|sha384|sha512|sha3-256|sha3-384|sha3-512|blake2b|blake2s|blake3):[0-9a-f]{16,}\Z"
+)
+
+
+def _check_suite_string_pattern(pattern: str, value: str, suite: SuiteSpec) -> bool:
+    """Enforce the active suite's hash tag and digest length on ref, key ID, and digest patterns."""
+    if pattern in _SUITE_BYTES_PATTERNS:
+        return suite.bytes_ref_re.match(value) is not None
+    if pattern in _SUITE_EVIDENCE_PATTERNS:
+        return suite.evidence_ref_re.match(value) is not None
+    if pattern in _SUITE_EVENT_PATTERNS:
+        return suite.event_ref_re.match(value) is not None
+    if pattern in _SUITE_EXACT_REF_PATTERNS:
+        return suite.exact_ref_re.match(value) is not None
+    if pattern in _SUITE_MANIFEST_MEMBER_PATTERNS:
+        return suite.manifest_member_ref_re.match(value) is not None
+    if pattern in _SUITE_KEY_ID_PATTERNS:
+        return suite.key_id_re.match(value) is not None
+    if pattern in _SUITE_DIGEST_PATTERNS:
+        return suite.digest_re.match(value) is not None
+    if suite.enforce_pq_quorum:
+        if (m_ref := _ANY_TYPED_REF_RE.match(value)) is not None:
+            if "#" in value:
+                return m_ref.group(1) == suite.hash_alg and len(m_ref.group(2)) == suite.digest_hex_len
+            return suite.exact_ref_re.match(value) is not None
+        if (m_cc := _ANY_CROSS_CHAIN_REF_RE.match(value)) is not None:
+            return (
+                m_cc.group(1) == suite.hash_alg
+                and len(m_cc.group(2)) == suite.digest_hex_len
+                and m_cc.group(3) == suite.hash_alg
+                and len(m_cc.group(4)) == suite.digest_hex_len
+            )
+        if _ANY_KEY_ID_RE.match(value) is not None:
+            return suite.key_id_re.match(value) is not None
+        if _ANY_KNOWN_DIGEST_RE.match(value) is not None:
+            return suite.digest_re.match(value) is not None
+    return True
+
+
 def validate_wire_schema(
     value: Any,
     schema: dict[str, Any],
     root: dict[str, Any] | None = None,
+    *,
+    suite: SuiteSpec | None = None,
 ) -> bool:
     """Validate `value` against one of the §2.7 JSON Schema 2020-12 wire schemas."""
     if root is None:
@@ -643,7 +933,7 @@ def validate_wire_schema(
 
     if "$ref" in schema:
         target = _resolve_json_pointer(root, schema["$ref"])
-        if not validate_wire_schema(value, target, root):
+        if not validate_wire_schema(value, target, root, suite=suite):
             return False
 
     if "type" in schema:
@@ -662,27 +952,33 @@ def validate_wire_schema(
         if "minLength" in schema and len(value) < schema["minLength"]:
             return False
         if "pattern" in schema:
-            compiled = re.compile(translate_regex_anchors(schema["pattern"]))
+            pat = schema["pattern"]
+            compiled = re.compile(translate_regex_anchors(pat))
             if compiled.search(value) is None:
+                return False
+            if suite is not None and not _check_suite_string_pattern(pat, value, suite):
                 return False
         if schema.get("format") == "date-time" and parse_rfc3339_instant(value) is None:
             return False
 
-    if type(value) is int and "minimum" in schema and value < schema["minimum"]:
-        return False
+    if type(value) is int:
+        if "minimum" in schema and value < schema["minimum"]:
+            return False
+        if "maximum" in schema and value > schema["maximum"]:
+            return False
 
     if isinstance(value, list):
         if "minItems" in schema and len(value) < schema["minItems"]:
             return False
         if "maxItems" in schema and len(value) > schema["maxItems"]:
             return False
-        if schema.get("uniqueItems") is True:
-            for idx, item in enumerate(value):
-                if any(json_eq(item, prev) for prev in value[:idx]):
-                    return False
+        if schema.get("uniqueItems") is True and not _all_json_unique(value):
+            return False
         if "items" in schema:
             item_schema = schema["items"]
-            if not all(validate_wire_schema(item, item_schema, root) for item in value):
+            if not all(
+                validate_wire_schema(item, item_schema, root, suite=suite) for item in value
+            ):
                 return False
 
     if isinstance(value, dict):
@@ -692,11 +988,13 @@ def validate_wire_schema(
             return False
         if "propertyNames" in schema:
             prop_name_schema = schema["propertyNames"]
-            if not all(validate_wire_schema(k, prop_name_schema, root) for k in value):
+            if not all(
+                validate_wire_schema(k, prop_name_schema, root, suite=suite) for k in value
+            ):
                 return False
         props = schema.get("properties", {})
         for k, subschema in props.items():
-            if k in value and not validate_wire_schema(value[k], subschema, root):
+            if k in value and not validate_wire_schema(value[k], subschema, root, suite=suite):
                 return False
         if "additionalProperties" in schema:
             ap = schema["additionalProperties"]
@@ -704,29 +1002,37 @@ def validate_wire_schema(
                 if k not in props:
                     if ap is False:
                         return False
-                    if isinstance(ap, dict) and not validate_wire_schema(val, ap, root):
+                    if isinstance(ap, dict) and not validate_wire_schema(
+                        val, ap, root, suite=suite
+                    ):
                         return False
 
     if "allOf" in schema and not all(
-        validate_wire_schema(value, s, root) for s in schema["allOf"]
+        validate_wire_schema(value, s, root, suite=suite) for s in schema["allOf"]
     ):
         return False
 
     if "anyOf" in schema and not any(
-        validate_wire_schema(value, s, root) for s in schema["anyOf"]
+        validate_wire_schema(value, s, root, suite=suite) for s in schema["anyOf"]
     ):
         return False
 
     if "oneOf" in schema:
-        matches = sum(1 for s in schema["oneOf"] if validate_wire_schema(value, s, root))
+        matches = sum(
+            1 for s in schema["oneOf"] if validate_wire_schema(value, s, root, suite=suite)
+        )
         if matches != 1:
             return False
 
     if "if" in schema:
-        if validate_wire_schema(value, schema["if"], root):
-            if "then" in schema and not validate_wire_schema(value, schema["then"], root):
+        if validate_wire_schema(value, schema["if"], root, suite=suite):
+            if "then" in schema and not validate_wire_schema(
+                value, schema["then"], root, suite=suite
+            ):
                 return False
-        elif "else" in schema and not validate_wire_schema(value, schema["else"], root):
+        elif "else" in schema and not validate_wire_schema(
+            value, schema["else"], root, suite=suite
+        ):
             return False
 
     return True
@@ -842,8 +1148,8 @@ def _validate_def_schema_node(
         if type(pat) is not str:
             return False
         try:
-            re.compile(translate_regex_anchors(pat).encode("utf-8"))
-        except re.error:
+            compile_linear_regex(pat)
+        except LinearRegexError:
             return False
 
     if "minimum" in node and type(node["minimum"]) is not int:
@@ -859,8 +1165,8 @@ def _validate_def_schema_node(
         if types != ["object"] or type(kpat) is not str:
             return False
         try:
-            re.compile(translate_regex_anchors(kpat).encode("utf-8"))
-        except re.error:
+            compile_linear_regex(kpat)
+        except LinearRegexError:
             return False
 
     if "maxEntries" in node:
@@ -1018,7 +1324,13 @@ def parse_definition_document(raw_bytes: bytes) -> ParsedDefinition | None:
     return ParsedDefinition(kind=kind, signatures=sigs, schema=schema)
 
 
-def _match_ref_spec(value: str, spec: dict[str, Any], *, allow_cross_chain: bool = True) -> bool:
+def _match_ref_spec(
+    value: str,
+    spec: dict[str, Any],
+    *,
+    suite: SuiteSpec = DEFAULT_SUITE,
+    allow_cross_chain: bool = True,
+) -> bool:
     if value.startswith("chain:"):
         if not allow_cross_chain:
             return False
@@ -1027,23 +1339,24 @@ def _match_ref_spec(value: str, spec: dict[str, Any], *, allow_cross_chain: bool
             if "/" not in rest:
                 return False
             chain_name, inner_ref = rest.split("/", 1)
-            if EVIDENCE_REF_RE.match(chain_name) is None:
+            if suite.evidence_ref_re.match(chain_name) is None:
                 return False
-            return _match_ref_spec(inner_ref, spec, allow_cross_chain=False)
+            return _match_ref_spec(inner_ref, spec, suite=suite, allow_cross_chain=False)
         if "anyOf" in spec:
             return any(
-                _match_ref_spec(value, alt, allow_cross_chain=True) for alt in spec["anyOf"]
+                _match_ref_spec(value, alt, suite=suite, allow_cross_chain=True)
+                for alt in spec["anyOf"]
             )
         return False
     if "bytes" in spec:
-        return BYTES_REF_RE.match(value) is not None
+        return suite.bytes_ref_re.match(value) is not None
     if "evidence" in spec:
-        return EVIDENCE_REF_RE.match(value) is not None
+        return suite.evidence_ref_re.match(value) is not None
     if "event" in spec:
-        return EVENT_REF_RE.match(value) is not None
+        return suite.event_ref_re.match(value) is not None
     if "anyOf" in spec:
         return any(
-            _match_ref_spec(value, alt, allow_cross_chain=allow_cross_chain)
+            _match_ref_spec(value, alt, suite=suite, allow_cross_chain=allow_cross_chain)
             for alt in spec["anyOf"]
         )
     return False
@@ -1068,6 +1381,10 @@ def validate_body_against_schema(
     node: dict[str, Any],
     signers: list[str],
     parent_obj: dict[str, Any] | None = None,
+    *,
+    suite: SuiteSpec = DEFAULT_SUITE,
+    exempt_citation_array_prop: str | None = None,
+    exempt_scalar_depth: int = 0,
 ) -> bool:
     """Validate `value` against a pre-validated §2.8/§2.9 schema node."""
     types = _node_types(node)
@@ -1082,8 +1399,13 @@ def validate_body_against_schema(
             return False
         if "pattern" in node:
             pat = node["pattern"]
-            regex = re.compile(translate_regex_anchors(pat).encode("utf-8"))
-            if regex.search(value.encode("utf-8")) is None:
+            try:
+                regex = compile_linear_regex(pat)
+            except LinearRegexError:
+                return False
+            if not regex.search(value):
+                return False
+            if exempt_scalar_depth <= 0 and not _check_suite_string_pattern(pat, value, suite):
                 return False
             if pat == TIMESTAMP_PATTERN and parse_rfc3339_instant(value) is None:
                 return False
@@ -1105,10 +1427,10 @@ def validate_body_against_schema(
                 raw_key = decode_strict_base64(b64_key)
             except ValueError:
                 return False
-            derived_kid = compute_key_id(alg, raw_key)
+            derived_kid = compute_key_id(alg, raw_key, suite=suite)
             if derived_kid is None or value != derived_kid:
                 return False
-        if "ref" in node and not _match_ref_spec(value, node["ref"]):
+        if "ref" in node and not _match_ref_spec(value, node["ref"], suite=suite):
             return False
 
     if type(value) is int:
@@ -1118,12 +1440,19 @@ def validate_body_against_schema(
             return False
 
     if isinstance(value, list):
-        if node.get("unique") is True:
-            for idx, item in enumerate(value):
-                if any(json_eq(item, prev) for prev in value[:idx]):
-                    return False
+        if node.get("unique") is True and not _all_json_unique(value):
+            return False
+        item_exempt_depth = max(0, exempt_scalar_depth - 1)
         if "items" in node and not all(
-            validate_body_against_schema(item, node["items"], signers, None) for item in value
+            validate_body_against_schema(
+                item,
+                node["items"],
+                signers,
+                None,
+                suite=suite,
+                exempt_scalar_depth=(item_exempt_depth if isinstance(item, dict) else 0),
+            )
+            for item in value
         ):
             return False
 
@@ -1131,8 +1460,11 @@ def validate_body_against_schema(
         if "maxEntries" in node and len(value) > node["maxEntries"]:
             return False
         if "keys" in node:
-            key_regex = re.compile(translate_regex_anchors(node["keys"]).encode("utf-8"))
-            if not all(key_regex.search(k.encode("utf-8")) is not None for k in value):
+            try:
+                key_regex = compile_linear_regex(node["keys"])
+            except LinearRegexError:
+                return False
+            if not all(key_regex.search(k) for k in value):
                 return False
         props = node.get("properties", {})
         if "required" in node and not all(req in value for req in node["required"]):
@@ -1140,12 +1472,41 @@ def validate_body_against_schema(
         if node.get("additionalProperties") is False and not all(k in props for k in value):
             return False
         for k, subnode in props.items():
-            if k in value and not validate_body_against_schema(value[k], subnode, signers, value):
-                return False
+            if k in value:
+                prop_val = value[k]
+                if (
+                    exempt_citation_array_prop is not None
+                    and k == exempt_citation_array_prop
+                    and isinstance(prop_val, list)
+                ):
+                    child_exempt_depth = 2
+                elif (
+                    exempt_scalar_depth == 1
+                    and k in CHECKPOINT_CROSS_SUITE_EXEMPT_FIELDS
+                    and type(prop_val) is str
+                ):
+                    child_exempt_depth = 1
+                else:
+                    child_exempt_depth = 0
+                if not validate_body_against_schema(
+                    prop_val,
+                    subnode,
+                    signers,
+                    value,
+                    suite=suite,
+                    exempt_scalar_depth=child_exempt_depth,
+                ):
+                    return False
         if "values" in node:
             val_node = node["values"]
             for k, val in value.items():
-                if k not in props and not validate_body_against_schema(val, val_node, signers, None):
+                if k not in props and not validate_body_against_schema(
+                    val,
+                    val_node,
+                    signers,
+                    None,
+                    suite=suite,
+                ):
                     return False
         if "nonEmpty" in node:
             for name in node["nonEmpty"]:
@@ -1192,7 +1553,7 @@ def validate_body_against_schema(
                 raw_key = decode_strict_base64(b64_key)
             except ValueError:
                 return False
-            if not is_admissible_public_key(alg, raw_key):
+            if not is_admissible_public_key(alg, raw_key, suite=suite):
                 return False
 
     return True
@@ -1203,7 +1564,8 @@ def validate_body_against_schema(
 # ---------------------------------------------------------------------------
 
 _cached_schemas: dict[str, dict[str, Any]] | None = None
-_cached_base_defs: tuple[dict[str, bytes], set[str]] | None = None
+_cached_base_defs: dict[str, tuple[dict[str, bytes], set[str]]] = {}
+_cached_base_index_by_kind: dict[str, dict[str, str]] = {}
 
 
 def _load_bundled_schemas() -> dict[str, dict[str, Any]]:
@@ -1223,25 +1585,155 @@ def _load_bundled_schemas() -> dict[str, dict[str, Any]]:
     return _cached_schemas
 
 
-def _load_base_definitions() -> tuple[dict[str, bytes], set[str]]:
-    global _cached_base_defs
-    if _cached_base_defs is None:
+def _load_base_definitions(
+    suite: SuiteSpec = DEFAULT_SUITE,
+) -> tuple[dict[str, bytes], set[str]]:
+    cached = _cached_base_defs.get(suite.hash_alg)
+    if cached is None:
         defs_dir = _DATA_DIR / "definitions"
         index = json.loads((defs_dir / "index.json").read_bytes().decode("utf-8"))
         by_ref: dict[str, bytes] = {}
         index_refs: set[str] = set()
         for kind_path, ref in index.items():
+            if not suite.bytes_ref_re.match(ref):
+                continue
             index_refs.add(ref)
             doc_path = defs_dir / f"{kind_path}.json"
             raw = doc_path.read_bytes()
-            if bytes_ref(raw) == ref:
+            if bytes_ref(raw, suite=suite) == ref:
                 by_ref[ref] = raw
-        _cached_base_defs = (by_ref, index_refs)
-    return _cached_base_defs
+        cached = (by_ref, index_refs)
+        _cached_base_defs[suite.hash_alg] = cached
+    return cached
 
 
-def load_definitions_dir(directory: str | Path) -> dict[str, bytes]:
-    """Load reader-installed definitions from a directory, keyed by bytes:sha256:<hex>."""
+def _load_base_definition_index(suite: SuiteSpec = DEFAULT_SUITE) -> dict[str, str]:
+    """Return mapping of frozen base `kind_path -> bytes:<hash>:<hex>` for `suite`."""
+    if not suite.enforce_pq_quorum:
+        return LEGACY_V2_SHA256_BASE_REFS
+    cached = _cached_base_index_by_kind.get(suite.hash_alg)
+    if cached is None:
+        defs_dir = _DATA_DIR / "definitions"
+        index = json.loads((defs_dir / "index.json").read_bytes().decode("utf-8"))
+        by_kind: dict[str, str] = {}
+        for kind_path, ref in index.items():
+            if type(kind_path) is str and type(ref) is str and suite.bytes_ref_re.match(ref):
+                by_kind[kind_path] = ref
+        cached = by_kind
+        _cached_base_index_by_kind[suite.hash_alg] = cached
+    return cached
+
+
+def _key_obj_derives_id(key_obj: Any, expected_kid: Any, suite: SuiteSpec) -> bool:
+    if not isinstance(key_obj, dict) or type(expected_kid) is not str:
+        return False
+    alg = key_obj.get("algorithm")
+    b64_key = key_obj.get("bytes")
+    if type(alg) is not str or type(b64_key) is not str:
+        return False
+    try:
+        raw = decode_strict_base64(b64_key)
+    except ValueError:
+        return False
+    derived = compute_key_id(alg, raw, suite=suite)
+    return derived is not None and derived == expected_kid
+
+
+def _core_sig_count_ok(
+    kind_path: str,
+    body: dict[str, Any],
+    signers: list[str],
+    suite: SuiteSpec,
+) -> bool:
+    """Enforce normative code-level signature count for all Core 11 kinds."""
+    if kind_path not in CORE_11_KINDS:
+        return True
+    if kind_path in (CHAIN_STARTED_KIND, ROOTS_CHANGED_KIND, EPOCH_SEAL_KIND, CHECKPOINT_KIND, DEFINITION_PUBLISHED_KIND):
+        return len(signers) == 1
+    if kind_path in (DEPLOYMENT_KIND, ROOT_CHANGE_APPROVAL_KIND, SUCCESSION_KIND, BADGE_KIND):
+        return len(signers) == 2
+    if kind_path == ENDORSEMENT_KIND:
+        if "parent" in body:
+            return len(signers) == 1
+        return (1 <= len(signers) <= 16) if suite.enforce_r1_quorum else (len(signers) == 1)
+    if kind_path == REVOCATION_KIND:
+        return (1 <= len(signers) <= 16) if suite.enforce_r1_quorum else (len(signers) == 1)
+    return True
+
+
+def _core_signer_bindings_ok(
+    kind_path: str,
+    payload: dict[str, Any],
+    body: dict[str, Any],
+    signers: list[str],
+    suite: SuiteSpec,
+) -> bool:
+    """Enforce normative code-level envelope signer and key-derivation bindings for Core 11 kinds."""
+    if kind_path not in CORE_11_KINDS:
+        return True
+    if not signers or signers[0] != payload.get("issuer"):
+        return False
+    if kind_path == CHAIN_STARTED_KIND:
+        return (
+            body.get("bootstrap") == signers[0]
+            and _key_obj_derives_id(body.get("bootstrapKey"), body.get("bootstrap"), suite)
+        )
+    if kind_path == DEPLOYMENT_KIND:
+        roots = body.get("roots")
+        return (
+            len(signers) >= 2
+            and body.get("bootstrap") == signers[0]
+            and body.get("claimedBy") == signers[1]
+            and isinstance(roots, list)
+            and all(
+                isinstance(r, dict)
+                and _key_obj_derives_id(r.get("publicKey"), r.get("key"), suite)
+                for r in roots
+            )
+        )
+    if kind_path == ROOTS_CHANGED_KIND:
+        roots = body.get("roots")
+        return (
+            body.get("signer") == signers[0]
+            and _key_obj_derives_id(body.get("signerKey"), body.get("signer"), suite)
+            and isinstance(roots, list)
+            and all(
+                isinstance(r, dict)
+                and _key_obj_derives_id(r.get("publicKey"), r.get("key"), suite)
+                for r in roots
+            )
+        )
+    if kind_path == ROOT_CHANGE_APPROVAL_KIND:
+        return (
+            len(signers) >= 2
+            and body.get("root") == signers[0]
+            and body.get("custodianKey") == signers[1]
+            and _key_obj_derives_id(
+                body.get("custodianPublicKey"), body.get("custodianKey"), suite
+            )
+        )
+    if kind_path == SUCCESSION_KIND:
+        return (
+            len(signers) >= 2
+            and body.get("predecessor") == signers[0]
+            and body.get("successor") == signers[1]
+            and _key_obj_derives_id(body.get("successorKey"), body.get("successor"), suite)
+        )
+    if kind_path == BADGE_KIND:
+        return (
+            len(signers) >= 2
+            and body.get("subject") == signers[1]
+            and _key_obj_derives_id(body.get("subjectKey"), body.get("subject"), suite)
+        )
+    return True
+
+
+def load_definitions_dir(
+    directory: str | Path,
+    *,
+    suite: SuiteSpec = DEFAULT_SUITE,
+) -> dict[str, bytes]:
+    """Load reader-installed definitions from a directory, keyed by bytes:<hash>:<hex>."""
     root = Path(directory)
     if not root.is_dir():
         raise ProvenanceInputError(f"no definitions directory at {directory}")
@@ -1250,7 +1742,7 @@ def load_definitions_dir(directory: str | Path) -> dict[str, bytes]:
         for path in sorted(root.rglob("*.json")):
             if path.is_file():
                 raw = path.read_bytes()
-                out[bytes_ref(raw)] = raw
+                out[bytes_ref(raw, suite=suite)] = raw
     except OSError as exc:
         raise ProvenanceInputError(f"cannot read definitions directory {directory}: {exc}") from exc
     return out
@@ -1267,6 +1759,7 @@ class OpenedRecord:
     signers: list[str]
     all_signatures_ok: bool
     any_signature_failed: bool = False
+    suite_failed: bool = False
 
     @property
     def kind_path(self) -> str | None:
@@ -1295,9 +1788,15 @@ def _finding(
     }
 
 
+def _is_pinned_core_namespace(kind_path: str | None) -> bool:
+    """Return True iff `kind_path` belongs to the frozen `core.r5e.io/*` or `provenance.r5e.io/*` namespace."""
+    return type(kind_path) is str and kind_path.startswith(("core.r5e.io/", "provenance.r5e.io/"))
+
+
 def _build_report(
     findings: list[dict[str, Any]],
     start_info: dict[str, Any] | None = None,
+    definitions_info: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     sorted_findings = sorted(
         findings,
@@ -1319,6 +1818,8 @@ def _build_report(
     }
     if start_info is not None:
         report["start"] = start_info
+    if definitions_info:
+        report["definitions"] = definitions_info
     return report
 
 
@@ -1373,10 +1874,15 @@ def _publisher_believed_for_kind(
 def _is_publication_from_stranger(
     payload: dict[str, Any],
     publisher_domains: dict[str, set[str] | None],
+    r5e_endorser_set: frozenset[str] = frozenset(),
 ) -> bool:
     """Return True unless `issuer` is trusted and believed about every string kind listed (§6.2a / A9 §4)."""
     issuer = payload.get("issuer")
-    if type(issuer) is not str or issuer not in publisher_domains:
+    if type(issuer) is not str:
+        return True
+    if issuer in r5e_endorser_set:
+        return False
+    if issuer not in publisher_domains:
         return True
     body = payload.get("body")
     defs = body.get("definitions") if isinstance(body, dict) else None
@@ -1396,11 +1902,28 @@ def _validate_reader_options(
     trusted_chain: str | None,
     min_start_seq: int | None,
     trusted_publishers: Sequence[str] = (),
+    r5e_endorsers: Sequence[str] = (),
+    *,
+    suite: SuiteSpec = DEFAULT_SUITE,
 ) -> None:
-    if trusted_roots is not None and trusted_chain is not None:
-        raise ProvenanceInputError("trusted_roots and trusted_chain are mutually exclusive")
+    if suite.enforce_pq_quorum:
+        if trusted_roots is not None:
+            if trusted_chain is None:
+                raise ProvenanceInputError(
+                    "trusted_roots requires trusted_chain under r5e.suite/cnsa2-v1"
+                )
+            if len(trusted_roots) == 0:
+                raise ProvenanceInputError(
+                    "trusted_roots cannot be empty under r5e.suite/cnsa2-v1"
+                )
+            for r in trusted_roots:
+                if type(r) is not str or not r:
+                    raise ProvenanceInputError(f"invalid trusted_root entry: {r!r}")
+    else:
+        if trusted_roots is not None and trusted_chain is not None:
+            raise ProvenanceInputError("trusted_roots and trusted_chain are mutually exclusive")
     if trusted_chain is not None and (
-        type(trusted_chain) is not str or not EVIDENCE_REF_RE.match(trusted_chain)
+        type(trusted_chain) is not str or not suite.evidence_ref_re.match(trusted_chain)
     ):
         raise ProvenanceInputError(f"invalid trusted_chain reference: {trusted_chain!r}")
     if min_start_seq is not None and (
@@ -1411,36 +1934,157 @@ def _validate_reader_options(
     ):
         raise ProvenanceInputError(f"min_start_seq must be an integer >= 2, got {min_start_seq!r}")
     _parse_trusted_publishers(trusted_publishers)
+    for endorser in r5e_endorsers:
+        if type(endorser) is not str or not endorser:
+            raise ProvenanceInputError(f"invalid r5e_endorser entry: {endorser!r}")
 
 
-def _collect_bytes_refs(node: Any, out: set[str]) -> None:
+def _collect_bytes_refs(node: Any, out: set[str], suite: SuiteSpec = DEFAULT_SUITE) -> None:
     if type(node) is str:
-        if BYTES_REF_RE.match(node):
+        if suite.bytes_ref_re.match(node):
             out.add(node)
     elif isinstance(node, list):
         for item in node:
-            _collect_bytes_refs(item, out)
+            _collect_bytes_refs(item, out, suite)
     elif isinstance(node, dict):
         for val in node.values():
-            _collect_bytes_refs(val, out)
+            _collect_bytes_refs(val, out, suite)
 
 
-def _collect_record_content_refs(kind_path: str | None, body: Any) -> set[str]:
-    """Collect distinct `bytes:sha256:...` refs in `body`, excluding `targets` per A7 §4.4."""
+def _collect_record_content_refs(
+    kind_path: str | None,
+    body: Any,
+    *,
+    suite: SuiteSpec = DEFAULT_SUITE,
+) -> set[str]:
+    """Collect distinct `bytes:<hash>:...` refs in `body`, excluding `targets` per A7 §4.4."""
     cited: set[str] = set()
     if kind_path in (RETENTION_HOLD_KIND, PAYLOAD_DISPOSITION_KIND) and isinstance(body, dict):
         for k, val in body.items():
             if k != "targets":
-                _collect_bytes_refs(val, cited)
+                _collect_bytes_refs(val, cited, suite)
     else:
-        _collect_bytes_refs(body, cited)
+        _collect_bytes_refs(body, cited, suite)
     return cited
+
+
+def _es384_allowed_at_signer_position(payload: dict[str, Any], sig_idx: int) -> bool:
+    """Return True iff `es384` is permitted at 0-based signer index `sig_idx` under A12 §4.1."""
+    api_version = payload.get("apiVersion")
+    kind = payload.get("kind")
+    if type(api_version) is not str or type(kind) is not str:
+        return False
+    kpath = f"{api_version}/{kind}"
+    body = payload.get("body")
+    if kpath == ROOTS_CHANGED_KIND:
+        return sig_idx == 0 and isinstance(body, dict) and body.get("authorization") == "quorum"
+    if kpath == ROOT_CHANGE_APPROVAL_KIND:
+        return sig_idx == 0
+    if kpath == ENDORSEMENT_KIND:
+        return isinstance(body, dict) and "parent" not in body
+    return kpath == REVOCATION_KIND
+
+
+def _check_non_root_key_id_error(val: Any, suite: SuiteSpec) -> str | None:
+    if type(val) is not str:
+        return None
+    alg = _key_id_algorithm(val)
+    if alg not in (suite.root_algs | suite.non_root_algs):
+        return "body_does_not_match_definition"
+    if alg not in suite.non_root_algs:
+        return "algorithm_not_allowed_for_role"
+    return None
+
+
+def _check_non_root_key_obj_error(val: Any, suite: SuiteSpec) -> str | None:
+    if not isinstance(val, dict):
+        return None
+    alg = val.get("algorithm")
+    if alg not in (suite.root_algs | suite.non_root_algs):
+        return "body_does_not_match_definition"
+    if alg not in suite.non_root_algs:
+        return "algorithm_not_allowed_for_role"
+    return None
+
+
+def _body_role_algorithm_error(
+    kind_path: str,
+    body: dict[str, Any],
+    suite: SuiteSpec,
+) -> str | None:
+    """Check A12 §4.1 non-root body key fields (`body_does_not_match_definition` vs `algorithm_not_allowed_for_role`)."""
+    checks: list[str | None] = []
+    if kind_path == CHAIN_STARTED_KIND:
+        checks.extend((
+            _check_non_root_key_id_error(body.get("bootstrap"), suite),
+            _check_non_root_key_obj_error(body.get("bootstrapKey"), suite),
+            _check_non_root_key_id_error(body.get("publisher"), suite),
+        ))
+    elif kind_path == DEPLOYMENT_KIND:
+        checks.extend((
+            _check_non_root_key_id_error(body.get("bootstrap"), suite),
+            _check_non_root_key_id_error(body.get("claimedBy"), suite),
+        ))
+        for cust in body.get("custodians", ()):
+            if isinstance(cust, dict) and "key" in cust:
+                checks.append(_check_non_root_key_id_error(cust["key"], suite))
+        for rk in body.get("recoveryKeys", ()):
+            checks.append(_check_non_root_key_id_error(rk, suite))
+    elif kind_path == ROOTS_CHANGED_KIND:
+        if body.get("authorization") == "recovery":
+            checks.extend((
+                _check_non_root_key_id_error(body.get("signer"), suite),
+                _check_non_root_key_obj_error(body.get("signerKey"), suite),
+            ))
+        for cust in body.get("custodians", ()):
+            if isinstance(cust, dict) and "key" in cust:
+                checks.append(_check_non_root_key_id_error(cust["key"], suite))
+        for rk in body.get("recoveryKeys", ()):
+            checks.append(_check_non_root_key_id_error(rk, suite))
+    elif kind_path == ROOT_CHANGE_APPROVAL_KIND:
+        root_val = body.get("root")
+        if type(root_val) is str and _key_id_algorithm(root_val) not in (
+            suite.root_algs | suite.non_root_algs
+        ):
+            checks.append("body_does_not_match_definition")
+        checks.extend((
+            _check_non_root_key_id_error(body.get("custodianKey"), suite),
+            _check_non_root_key_obj_error(body.get("custodianPublicKey"), suite),
+        ))
+    elif kind_path == ENDORSEMENT_KIND:
+        checks.append(_check_non_root_key_id_error(body.get("subject"), suite))
+    elif kind_path == BADGE_KIND:
+        checks.extend((
+            _check_non_root_key_id_error(body.get("subject"), suite),
+            _check_non_root_key_obj_error(body.get("subjectKey"), suite),
+        ))
+    elif kind_path == SUCCESSION_KIND:
+        checks.extend((
+            _check_non_root_key_id_error(body.get("predecessor"), suite),
+            _check_non_root_key_id_error(body.get("successor"), suite),
+            _check_non_root_key_obj_error(body.get("successorKey"), suite),
+        ))
+    elif kind_path == PRINCIPAL_KIND:
+        checks.extend((
+            _check_non_root_key_id_error(body.get("key"), suite),
+            _check_non_root_key_obj_error(body.get("publicKey"), suite),
+        ))
+    elif kind_path == RETENTION_HOLD_RELEASE_KIND:
+        checks.append(_check_non_root_key_id_error(body.get("releasedBy"), suite))
+
+    if "body_does_not_match_definition" in checks:
+        return "body_does_not_match_definition"
+    if "algorithm_not_allowed_for_role" in checks:
+        return "algorithm_not_allowed_for_role"
+    return None
 
 
 def verify_record_envelope(
     rec_ref: str,
     env: Any,
     signed_schema: dict[str, Any],
+    *,
+    suite: SuiteSpec = DEFAULT_SUITE,
 ) -> tuple[tuple[bytes, dict[str, Any], list[tuple[str, bytes]]] | None, dict[str, Any]]:
     """Run §5 Layer 1 identity steps on a single record entry."""
     if not isinstance(env, dict) or not validate_wire_schema(env, signed_schema):
@@ -1470,7 +2114,7 @@ def verify_record_envelope(
     if len(set(signer_ids)) != len(signer_ids):
         return None, _finding(1, rec_ref, "identity", "failed", "duplicate_signer")
 
-    actual_ref = evidence_ref(payload_bytes)
+    actual_ref = evidence_ref(payload_bytes, suite=suite)
     if actual_ref != rec_ref:
         return None, _finding(
             1, rec_ref, "identity", "failed", "payload_hashes_to_another_reference", actual_ref
@@ -1479,26 +2123,91 @@ def verify_record_envelope(
     return (payload_bytes, payload, sig_entries), _finding(1, rec_ref, "identity", "ok", "ok")
 
 
+def _bundle_top_level_refs_match_suite(bundle: dict[str, Any], suite: SuiteSpec) -> bool:
+    """Enforce active suite hash tag & digest length on top-level export arrays outside records/blobs."""
+    scope = bundle.get("scope")
+    if isinstance(scope, dict):
+        for entry in scope.get("at", ()):
+            if not isinstance(entry, dict) or suite.evidence_ref_re.match(entry.get("event", "")) is None:
+                return False
+    for seal_ref in bundle.get("seals", ()):
+        if type(seal_ref) is not str or suite.evidence_ref_re.match(seal_ref) is None:
+            return False
+    for cp_ref in bundle.get("checkpoints", ()):
+        if type(cp_ref) is not str or suite.evidence_ref_re.match(cp_ref) is None:
+            return False
+    for om in bundle.get("omissions", ()):
+        if not isinstance(om, dict) or suite.exact_ref_re.match(om.get("ref", "")) is None:
+            return False
+    for key_entry in bundle.get("keys", ()):
+        if not isinstance(key_entry, dict) or suite.key_id_re.match(key_entry.get("keyid", "")) is None:
+            return False
+    for proof in bundle.get("proofs", ()):
+        if not isinstance(proof, dict):
+            return False
+        if (
+            suite.evidence_ref_re.match(proof.get("record", "")) is None
+            or suite.evidence_ref_re.match(proof.get("seal", "")) is None
+        ):
+            return False
+        for sib in proof.get("siblings", ()):
+            if type(sib) is not str or suite.digest_re.match(sib) is None:
+                return False
+    for pub_proof in bundle.get("publicationProofs", ()):
+        if not isinstance(pub_proof, dict):
+            return False
+        if (
+            suite.bytes_ref_re.match(pub_proof.get("targetProfileRef", "")) is None
+            or suite.evidence_ref_re.match(pub_proof.get("commitment", "")) is None
+            or suite.bytes_ref_re.match(pub_proof.get("proofRef", "")) is None
+        ):
+            return False
+    return True
+
+
 def verify_provenance_bundle(
     bundle: Any,
     *,
     trusted_profiles: Sequence[str] = (),
     trusted_publishers: Sequence[str] = (),
+    r5e_endorsers: Sequence[str] = (),
     trusted_roots: Sequence[str] | None = None,
     trusted_chain: str | None = None,
     min_start_seq: int | None = None,
     installed_definitions: dict[str, bytes] | None = None,
+    suite: str | SuiteSpec | None = None,
 ) -> dict[str, Any]:
     """Verify a parsed Provenance v2 export bundle and return the §9 report object."""
-    _validate_reader_options(trusted_roots, trusted_chain, min_start_seq, trusted_publishers)
+    active_suite = resolve_suite(suite)
+    _validate_reader_options(
+        trusted_roots,
+        trusted_chain,
+        min_start_seq,
+        trusted_publishers,
+        r5e_endorsers,
+        suite=active_suite,
+    )
     schemas = _load_bundled_schemas()
-    base_defs_by_ref, base_def_index_refs = _load_base_definitions()
+    base_defs_by_ref, base_def_index_refs = _load_base_definitions(active_suite)
+    base_def_by_kind = _load_base_definition_index(active_suite)
     installed_by_ref = installed_definitions or {}
     trusted_profile_set = set(trusted_profiles)
     publisher_domains = _parse_trusted_publishers(trusted_publishers)
+    r5e_endorser_set = frozenset(r5e_endorsers)
 
-    # §3. The bundle
-    if not isinstance(bundle, dict) or not validate_wire_schema(bundle, schemas["export.schema.json"]):
+    # §3. The bundle (hash-neutral wire shape on records/blobs so Layer 1/2 report exact codes;
+    # enforce active suite hash tags on all other top-level export arrays).
+    export_schema_suite = None if active_suite.enforce_pq_quorum else active_suite
+    if (
+        not isinstance(bundle, dict)
+        or not validate_wire_schema(
+            bundle, schemas["export.schema.json"], suite=export_schema_suite
+        )
+        or (
+            active_suite.enforce_pq_quorum
+            and not _bundle_top_level_refs_match_suite(bundle, active_suite)
+        )
+    ):
         return _build_report([_finding(1, "bundle", "shape", "failed", "malformed_bundle")])
 
     seen_record_refs: set[str] = set()
@@ -1519,7 +2228,7 @@ def verify_provenance_bundle(
         except ValueError:
             findings.append(_finding(2, b_ref, "content_hash", "failed", "invalid_base64"))
             continue
-        if bytes_ref(raw_blob) != b_ref:
+        if bytes_ref(raw_blob, suite=active_suite) != b_ref:
             findings.append(
                 _finding(2, b_ref, "content_hash", "failed", "bytes_do_not_match_reference")
             )
@@ -1541,25 +2250,94 @@ def verify_provenance_bundle(
             continue
         keys_by_id[kid] = (alg, raw_key)
 
-    # §5. Layer 1: identity & signatures
+    # §5. Layer 1: identity, suite revision (A12 §3.1), & signatures
     opened_records: list[OpenedRecord] = []
     opened_by_ref: dict[str, OpenedRecord] = {}
     signed_schema = schemas["signed-evidence.schema.json"]
+    allowed_suite_algs = active_suite.root_algs | active_suite.non_root_algs
 
     for rec_entry in bundle["records"]:
         rec_ref = rec_entry["ref"]
         env = rec_entry["envelope"]
-        opened, id_finding = verify_record_envelope(rec_ref, env, signed_schema)
+        opened, id_finding = verify_record_envelope(
+            rec_ref, env, signed_schema, suite=active_suite
+        )
         findings.append(id_finding)
         if opened is None:
             continue
 
         payload_bytes, payload, sig_entries = opened
+        rec_api = payload.get("apiVersion")
+        rec_kind = payload.get("kind")
+        rec_kpath = (
+            f"{rec_api}/{rec_kind}" if type(rec_api) is str and type(rec_kind) is str else None
+        )
+
+        # A12 §3.1: Required ChainStarted.body.suite revision check (Layer 1, zero silent fallback)
+        suite_failed = False
+        if active_suite.require_suite_field and rec_kpath == CHAIN_STARTED_KIND:
+            rec_body = payload.get("body")
+            raw_suite = rec_body.get("suite") if isinstance(rec_body, dict) else None
+            if not isinstance(rec_body, dict) or type(raw_suite) is not str or not raw_suite:
+                suite_failed = True
+                findings.append(
+                    _finding(1, rec_ref, "suite", "failed", "missing_suite_revision", None)
+                )
+            elif raw_suite != active_suite.name:
+                suite_failed = True
+                findings.append(
+                    _finding(1, rec_ref, "suite", "failed", "unsupported_suite_revision", raw_suite)
+                )
+            else:
+                findings.append(_finding(1, rec_ref, "suite", "ok", "ok", active_suite.name))
+
         msg = dsse_pae(env["payloadType"], payload_bytes)
         all_sigs_ok = True
         any_sig_failed = False
 
-        for sig_kid, sig_bytes in sig_entries:
+        for sig_idx, (sig_kid, sig_bytes) in enumerate(sig_entries):
+            if active_suite.enforce_pq_quorum:
+                kid_parts = _key_id_parts(sig_kid)
+                if kid_parts is not None and kid_parts[0] not in allowed_suite_algs:
+                    all_sigs_ok = False
+                    any_sig_failed = True
+                    findings.append(
+                        _finding(
+                            1, rec_ref, "signature", "failed", "unsupported_algorithm", sig_kid
+                        )
+                    )
+                    continue
+                if (
+                    kid_parts is not None
+                    and kid_parts[0] == "es384"
+                    and not _es384_allowed_at_signer_position(payload, sig_idx)
+                ):
+                    all_sigs_ok = False
+                    any_sig_failed = True
+                    findings.append(
+                        _finding(
+                            1,
+                            rec_ref,
+                            "signature",
+                            "failed",
+                            "algorithm_not_allowed_for_role",
+                            sig_kid,
+                        )
+                    )
+                    continue
+                if (
+                    kid_parts is None
+                    or kid_parts[1] != active_suite.hash_alg
+                    or len(kid_parts[2]) != active_suite.digest_hex_len
+                    or _HEX_LOWER_RE.match(kid_parts[2]) is None
+                ):
+                    all_sigs_ok = False
+                    any_sig_failed = True
+                    findings.append(
+                        _finding(1, rec_ref, "signature", "failed", "key_mismatch", sig_kid)
+                    )
+                    continue
+
             if sig_kid not in keys_by_id:
                 all_sigs_ok = False
                 findings.append(
@@ -1567,14 +2345,21 @@ def verify_provenance_bundle(
                 )
                 continue
             key_alg, key_bytes = keys_by_id[sig_kid]
-            if compute_key_id(key_alg, key_bytes) != sig_kid:
+            if active_suite.enforce_pq_quorum and key_alg not in allowed_suite_algs:
+                all_sigs_ok = False
+                any_sig_failed = True
+                findings.append(
+                    _finding(1, rec_ref, "signature", "failed", "unsupported_algorithm", sig_kid)
+                )
+                continue
+            if compute_key_id(key_alg, key_bytes, suite=active_suite) != sig_kid:
                 all_sigs_ok = False
                 any_sig_failed = True
                 findings.append(
                     _finding(1, rec_ref, "signature", "failed", "key_mismatch", sig_kid)
                 )
                 continue
-            if not verify_signature(key_alg, key_bytes, sig_bytes, msg):
+            if not verify_signature(key_alg, key_bytes, sig_bytes, msg, suite=active_suite):
                 all_sigs_ok = False
                 any_sig_failed = True
                 findings.append(
@@ -1589,28 +2374,10 @@ def verify_provenance_bundle(
             signers=[kid for kid, _ in sig_entries],
             all_signatures_ok=all_sigs_ok,
             any_signature_failed=any_sig_failed,
+            suite_failed=suite_failed,
         )
         opened_records.append(rec)
         opened_by_ref[rec_ref] = rec
-
-    # Pre-collect §6.2a verified publications
-    # Each statement: (pub_ref, issuer, kind_path, def_ref)
-    pub_statements_by_kind: dict[str, list[tuple[str, str, str]]] = {}
-    for rec in opened_records:
-        if rec.kind_path == DEFINITION_PUBLISHED_KIND and rec.all_signatures_ok:
-            issuer = rec.payload.get("issuer")
-            body = rec.payload.get("body")
-            defs = body.get("definitions") if isinstance(body, dict) else None
-            if type(issuer) is str and isinstance(defs, list):
-                for item in defs:
-                    if (
-                        isinstance(item, dict)
-                        and type(item.get("kind")) is str
-                        and type(item.get("definition")) is str
-                    ):
-                        pub_statements_by_kind.setdefault(item["kind"], []).append(
-                            (rec.ref, issuer, item["definition"])
-                        )
 
     # Pre-index omissions by ref (first occurrence wins)
     omissions_by_ref: dict[str, str] = {}
@@ -1627,9 +2394,14 @@ def verify_provenance_bundle(
     profile_bounds_ok_by_ref: dict[str, bool] = {}
     authority_ok_by_ref: dict[str, bool] = {}
     sealer_ok_by_ref: dict[str, bool] = {}
+    pub_statements_by_kind: dict[str, list[tuple[str, str, str]]] = {}
+    r5e_endorsed_by_pair: dict[tuple[str, str], list[str]] = {}
+    pub_result_by_ref: dict[str, str] = {}
+    def_authenticated_by_ref: dict[str, bool] = {}
+    core_mismatch_refs: set[str] = set()
+    extension_def_pairs: set[tuple[str, str]] = set()
 
-    # §6. Layer 2: Pass 1 — body check (§6.1 & §6.2) for all opened records
-    for rec in opened_records:
+    def _evaluate_record_body(rec: OpenedRecord) -> None:
         payload = rec.payload
         rec_ref = rec.ref
         kind_path = rec.kind_path
@@ -1637,74 +2409,163 @@ def verify_provenance_bundle(
         body = payload.get("body")
         body_ok_by_ref[rec_ref] = False
         body_result_by_ref[rec_ref] = "failed"
-        parsed_def: ParsedDefinition | None = None
-        if schema_ref is not None:
-            doc_bytes: bytes | None = None
-            for source in (base_defs_by_ref, installed_by_ref, blobs_by_ref):
-                candidate = source.get(schema_ref)
-                if candidate is not None and bytes_ref(candidate) == schema_ref:
-                    doc_bytes = candidate
+        parsed_def_by_ref[rec_ref] = None
+
+        if not validate_wire_schema(payload, envelope_schema, suite=active_suite):
+            findings.append(_finding(2, rec_ref, "body", "failed", "envelope_does_not_match_schema"))
+            return
+
+        causes = payload.get("causes")
+        causes_ok = True
+        if causes is not None:
+            for idx in range(len(causes) - 1):
+                if causes[idx].encode("utf-8") >= causes[idx + 1].encode("utf-8"):
+                    causes_ok = False
                     break
-            if doc_bytes is not None:
-                parsed_def = parse_definition_document(doc_bytes)
+        if not causes_ok:
+            findings.append(
+                _finding(2, rec_ref, "body", "failed", "causes_not_sorted_and_unique")
+            )
+            return
+
+        assert schema_ref is not None and kind_path is not None and isinstance(body, dict)
+
+        # Frozen Core & Provenance pin: ALL `core.r5e.io/*` & `provenance.r5e.io/*` kinds MUST match
+        # the built-in suite definition digest (never overridden by bundle blobs or any publisher).
+        is_core_ns = _is_pinned_core_namespace(kind_path)
+        if is_core_ns:
+            expected_base_ref = base_def_by_kind.get(kind_path)
+            if expected_base_ref is None or schema_ref != expected_base_ref:
+                core_mismatch_refs.add(rec_ref)
+                findings.append(
+                    _finding(2, rec_ref, "body", "failed", "core_definition_mismatch", schema_ref)
+                )
+                return
+        else:
+            extension_def_pairs.add((kind_path, schema_ref))
+
+        parsed_def: ParsedDefinition | None = None
+        sources: tuple[dict[str, bytes], ...] = (
+            (base_defs_by_ref,)
+            if (is_core_ns and active_suite.enforce_pq_quorum)
+            else (base_defs_by_ref, installed_by_ref, blobs_by_ref)
+        )
+        doc_bytes: bytes | None = None
+        for source in sources:
+            candidate = source.get(schema_ref)
+            if candidate is not None and bytes_ref(candidate, suite=active_suite) == schema_ref:
+                doc_bytes = candidate
+                break
+        if doc_bytes is not None:
+            parsed_def = parse_definition_document(doc_bytes)
         parsed_def_by_ref[rec_ref] = parsed_def
 
-        if not validate_wire_schema(payload, envelope_schema):
-            findings.append(_finding(2, rec_ref, "body", "failed", "envelope_does_not_match_schema"))
-        else:
-            causes = payload.get("causes")
-            causes_ok = True
-            if causes is not None:
-                for idx in range(len(causes) - 1):
-                    if causes[idx].encode("utf-8") >= causes[idx + 1].encode("utf-8"):
-                        causes_ok = False
-                        break
-            if not causes_ok:
-                findings.append(
-                    _finding(2, rec_ref, "body", "failed", "causes_not_sorted_and_unique")
-                )
+        sig_count_ok = False
+        if parsed_def is not None:
+            if active_suite.enforce_r1_quorum and (
+                (kind_path == ENDORSEMENT_KIND and "parent" not in body)
+                or kind_path == REVOCATION_KIND
+            ):
+                sig_count_ok = 1 <= len(rec.signers) <= 16
             else:
-                assert schema_ref is not None and kind_path is not None and isinstance(body, dict)
-                if parsed_def is None:
-                    body_result_by_ref[rec_ref] = "incomplete"
-                    findings.append(
-                        _finding(
-                            2, rec_ref, "body", "incomplete", "definition_not_available", schema_ref
-                        )
-                    )
-                elif parsed_def.kind != kind_path:
-                    findings.append(
-                        _finding(2, rec_ref, "body", "failed", "definition_is_for_another_kind")
-                    )
-                elif len(rec.signers) != parsed_def.signatures:
-                    findings.append(
-                        _finding(
-                            2,
-                            rec_ref,
-                            "body",
-                            "failed",
-                            "signature_count_differs_from_definition",
-                        )
-                    )
-                elif not validate_body_against_schema(body, parsed_def.schema, rec.signers):
-                    findings.append(
-                        _finding(2, rec_ref, "body", "failed", "body_does_not_match_definition")
-                    )
-                elif (
-                    payload.get("kind") in ("SessionOpened", "SessionClosed")
-                    and "session" in payload
-                    and "session" in body
-                    and not json_eq(payload["session"], body["session"])
-                ):
-                    findings.append(
-                        _finding(2, rec_ref, "body", "failed", "session_differs_from_body")
-                    )
-                else:
-                    body_ok_by_ref[rec_ref] = True
-                    body_result_by_ref[rec_ref] = "ok"
-                    findings.append(_finding(2, rec_ref, "body", "ok", "ok", kind_path))
+                sig_count_ok = len(rec.signers) == parsed_def.signatures
+        exempt_citation_prop = (
+            "crossSuiteCitations"
+            if parsed_def is not None
+            and parsed_def.kind == CHECKPOINT_KIND
+            and kind_path == CHECKPOINT_KIND
+            else None
+        )
+        if parsed_def is None:
+            body_result_by_ref[rec_ref] = "incomplete"
+            findings.append(
+                _finding(2, rec_ref, "body", "incomplete", "definition_not_available", schema_ref)
+            )
+        elif parsed_def.kind != kind_path:
+            findings.append(
+                _finding(2, rec_ref, "body", "failed", "definition_is_for_another_kind")
+            )
+        elif not sig_count_ok or not _core_sig_count_ok(kind_path, body, rec.signers, active_suite):
+            findings.append(
+                _finding(
+                    2,
+                    rec_ref,
+                    "body",
+                    "failed",
+                    "signature_count_differs_from_definition",
+                )
+            )
+        elif not validate_body_against_schema(
+            body,
+            parsed_def.schema,
+            rec.signers,
+            suite=active_suite,
+            exempt_citation_array_prop=exempt_citation_prop,
+        ) or not _core_signer_bindings_ok(kind_path, payload, body, rec.signers, active_suite):
+            findings.append(
+                _finding(2, rec_ref, "body", "failed", "body_does_not_match_definition")
+            )
+        elif (
+            payload.get("kind") in ("SessionOpened", "SessionClosed")
+            and "session" in payload
+            and "session" in body
+            and not json_eq(payload["session"], body["session"])
+        ):
+            findings.append(
+                _finding(2, rec_ref, "body", "failed", "session_differs_from_body")
+            )
+        elif (
+            active_suite.enforce_pq_quorum
+            and (role_err := _body_role_algorithm_error(kind_path, body, active_suite)) is not None
+        ):
+            findings.append(_finding(2, rec_ref, "body", "failed", role_err))
+        else:
+            body_ok_by_ref[rec_ref] = True
+            body_result_by_ref[rec_ref] = "ok"
+            findings.append(_finding(2, rec_ref, "body", "ok", "ok", kind_path))
 
-    # §6. Layer 2: Pass 2 — publication and profile bounds/authority
+    # §6. Layer 2: Pass 1a — evaluate DefinitionPublished records first
+    for rec in opened_records:
+        if rec.kind_path == DEFINITION_PUBLISHED_KIND:
+            _evaluate_record_body(rec)
+
+    # Collect §6.2a verified publications (ignoring any attempt to redefine core/provenance kinds)
+    # and separate cryptographic R5E endorsement evidence from `r5e_endorser_set`.
+    for rec in opened_records:
+        if (
+            rec.kind_path == DEFINITION_PUBLISHED_KIND
+            and rec.all_signatures_ok
+            and body_ok_by_ref.get(rec.ref, False)
+        ):
+            issuer = rec.payload.get("issuer")
+            body = rec.payload.get("body")
+            defs = body.get("definitions") if isinstance(body, dict) else None
+            if type(issuer) is str and isinstance(defs, list):
+                for item in defs:
+                    if (
+                        isinstance(item, dict)
+                        and type(item.get("kind")) is str
+                        and type(item.get("definition")) is str
+                    ):
+                        item_kind = item["kind"]
+                        item_def = item["definition"]
+                        if _is_pinned_core_namespace(item_kind):
+                            if base_def_by_kind.get(item_kind) != item_def:
+                                continue
+                        elif issuer in r5e_endorser_set:
+                            r5e_endorsed_by_pair.setdefault((item_kind, item_def), []).append(
+                                rec.ref
+                            )
+                        pub_statements_by_kind.setdefault(item_kind, []).append(
+                            (rec.ref, issuer, item_def)
+                        )
+
+    # §6. Layer 2: Pass 1b — body check (§6.1 & §6.2) for all remaining opened records
+    for rec in opened_records:
+        if rec.kind_path != DEFINITION_PUBLISHED_KIND:
+            _evaluate_record_body(rec)
+
+    # §6. Layer 2: Pass 2 — publication, definition authentication, and profile bounds/authority
     for rec in opened_records:
         payload = rec.payload
         rec_ref = rec.ref
@@ -1716,26 +2577,22 @@ def verify_provenance_bundle(
 
         # §6.2a & §6.3b / A6 §3 / A9 §4 Publication
         if kind_path == DEFINITION_PUBLISHED_KIND and _is_publication_from_stranger(
-            payload, publisher_domains
+            payload, publisher_domains, r5e_endorser_set
         ):
-            findings.append(
-                _finding(
-                    2,
-                    rec_ref,
-                    "publication",
-                    "incomplete",
-                    "publisher_not_trusted",
-                    rec_ref,
-                )
+            pub_finding = _finding(
+                2,
+                rec_ref,
+                "publication",
+                "incomplete",
+                "publisher_not_trusted",
+                rec_ref,
             )
         elif kind_path == CHAIN_STARTED_KIND and body_ok_by_ref[rec_ref]:
-            findings.append(
-                _verify_chain_started_publication(
-                    rec=rec,
-                    opened_by_ref=opened_by_ref,
-                    body_ok_by_ref=body_ok_by_ref,
-                    publisher_domains=publisher_domains,
-                )
+            pub_finding = _verify_chain_started_publication(
+                rec=rec,
+                opened_by_ref=opened_by_ref,
+                body_ok_by_ref=body_ok_by_ref,
+                publisher_domains=publisher_domains,
             )
         else:
             stmts = pub_statements_by_kind.get(kind_path, []) if kind_path is not None else []
@@ -1751,18 +2608,16 @@ def verify_provenance_bundle(
             matching_trusted = [s for s in trusted_stmts if s[2] == schema_ref]
             if matching_trusted:
                 best_ref = min((s[0] for s in matching_trusted), key=lambda r: r.encode("utf-8"))
-                findings.append(_finding(2, rec_ref, "publication", "ok", "ok", best_ref))
+                pub_finding = _finding(2, rec_ref, "publication", "ok", "ok", best_ref)
             elif trusted_stmts:
                 first_ref = min((s[0] for s in trusted_stmts), key=lambda r: r.encode("utf-8"))
-                findings.append(
-                    _finding(
-                        2,
-                        rec_ref,
-                        "publication",
-                        "failed",
-                        "definition_differs_from_published",
-                        first_ref,
-                    )
+                pub_finding = _finding(
+                    2,
+                    rec_ref,
+                    "publication",
+                    "failed",
+                    "definition_differs_from_published",
+                    first_ref,
                 )
             else:
                 matching_untrusted = [s for s in untrusted_stmts if s[2] == schema_ref]
@@ -1770,27 +2625,44 @@ def verify_provenance_bundle(
                     best_ref = min(
                         (s[0] for s in matching_untrusted), key=lambda r: r.encode("utf-8")
                     )
-                    findings.append(
-                        _finding(
-                            2,
-                            rec_ref,
-                            "publication",
-                            "incomplete",
-                            "publisher_not_trusted",
-                            best_ref,
-                        )
+                    pub_finding = _finding(
+                        2,
+                        rec_ref,
+                        "publication",
+                        "incomplete",
+                        "publisher_not_trusted",
+                        best_ref,
                     )
                 else:
-                    findings.append(
-                        _finding(
-                            2,
-                            rec_ref,
-                            "publication",
-                            "incomplete",
-                            "publication_not_carried",
-                            schema_ref,
-                        )
+                    pub_finding = _finding(
+                        2,
+                        rec_ref,
+                        "publication",
+                        "incomplete",
+                        "publication_not_carried",
+                        schema_ref,
                     )
+        findings.append(pub_finding)
+        pub_result_by_ref[rec_ref] = pub_finding["result"]
+
+        if rec_ref in core_mismatch_refs:
+            def_authenticated_by_ref[rec_ref] = False
+        elif _is_pinned_core_namespace(kind_path):
+            def_authenticated_by_ref[rec_ref] = (
+                kind_path is not None
+                and schema_ref is not None
+                and base_def_by_kind.get(kind_path) == schema_ref
+            )
+        else:
+            installed_cand = installed_by_ref.get(schema_ref) if schema_ref is not None else None
+            is_installed_def = (
+                schema_ref is not None
+                and installed_cand is not None
+                and bytes_ref(installed_cand, suite=active_suite) == schema_ref
+            )
+            def_authenticated_by_ref[rec_ref] = (
+                pub_result_by_ref[rec_ref] == "ok" or is_installed_def
+            )
 
         # §6.3 Profile bounds and authority
         raw_profile = blobs_by_ref.get(profile_ref) if profile_ref is not None else None
@@ -1811,7 +2683,9 @@ def verify_provenance_bundle(
             if profile_obj is None:
                 try:
                     cand = parse_canonical_json(raw_profile)
-                    if isinstance(cand, dict) and validate_wire_schema(cand, profile_schema):
+                    if isinstance(cand, dict) and validate_wire_schema(
+                        cand, profile_schema, suite=active_suite
+                    ):
                         profile_obj = cand
                         valid_profile_by_ref[profile_ref] = cand
                 except ValueError:
@@ -1882,7 +2756,38 @@ def verify_provenance_bundle(
                     )
 
                 if trusted_roots is None and trusted_chain is None:
-                    if profile_ref in trusted_profile_set:
+                    if rec_ref in core_mismatch_refs:
+                        authority_ok_by_ref[rec_ref] = False
+                        findings.append(
+                            _finding(
+                                2,
+                                rec_ref,
+                                "authority",
+                                "failed",
+                                "core_definition_mismatch",
+                                schema_ref,
+                            )
+                        )
+                    elif (
+                        body_ok_by_ref.get(rec_ref, False)
+                        and rec.all_signatures_ok
+                        and not def_authenticated_by_ref.get(rec_ref, False)
+                    ):
+                        auth_res = (
+                            "failed" if pub_result_by_ref.get(rec_ref) == "failed" else "incomplete"
+                        )
+                        authority_ok_by_ref[rec_ref] = False
+                        findings.append(
+                            _finding(
+                                2,
+                                rec_ref,
+                                "authority",
+                                auth_res,
+                                "unauthenticated_definition",
+                                schema_ref,
+                            )
+                        )
+                    elif profile_ref in trusted_profile_set:
                         authority_ok_by_ref[rec_ref] = True
                         findings.append(_finding(2, rec_ref, "authority", "ok", "ok", profile_ref))
                     else:
@@ -2078,7 +2983,9 @@ def verify_provenance_bundle(
         manifest_obj: dict[str, Any] | None = None
         try:
             cand_m = parse_canonical_json(raw_manifest)
-            if isinstance(cand_m, dict) and validate_wire_schema(cand_m, manifest_schema):
+            if isinstance(cand_m, dict) and validate_wire_schema(
+                cand_m, manifest_schema, suite=active_suite
+            ):
                 manifest_obj = cand_m
         except ValueError:
             manifest_obj = None
@@ -2105,7 +3012,7 @@ def verify_provenance_bundle(
         epoch_err: str | None = None
         if manifest_obj.get("format") != PROVENANCE_EPOCH_FORMAT:
             epoch_err = "epoch_manifest_format"
-        elif bytes_ref(canonical_json_bytes(manifest_obj)) != manifest_ref:
+        elif bytes_ref(canonical_json_bytes(manifest_obj), suite=active_suite) != manifest_ref:
             epoch_err = "epoch_manifest_ref"
         elif (
             type(first_seq) is not int
@@ -2113,7 +3020,7 @@ def verify_provenance_bundle(
             or (last_seq - first_seq + 1) != len(events)
         ):
             epoch_err = "epoch_range_length"
-        elif merkle_root_for_events(events) != seal_root:
+        elif merkle_root_for_events(events, suite=active_suite) != seal_root:
             epoch_err = "epoch_root"
         else:
             for idx, ev_ref in enumerate(events):
@@ -2217,7 +3124,9 @@ def verify_provenance_bundle(
             continue
 
         tree_size = (last_seq - first_seq + 1) if type(last_seq) is int else 0
-        if not verify_merkle_inclusion(p_rec_ref, p_index, tree_size, p_siblings, seal_root):
+        if not verify_merkle_inclusion(
+            p_rec_ref, p_index, tree_size, p_siblings, seal_root, suite=active_suite
+        ):
             findings.append(
                 _finding(
                     3,
@@ -2233,31 +3142,102 @@ def verify_provenance_bundle(
         seal_covered_refs.setdefault(p_seal_ref, set()).add(p_rec_ref)
         findings.append(_finding(3, p_rec_ref, "membership", "ok", "ok", p_seal_ref))
 
+    # A12 §5: Layer 3 cross-suite citations on opened Checkpoint records with body == ok
+    if active_suite.enforce_pq_quorum:
+        for rec in opened_records:
+            if rec.kind_path == CHECKPOINT_KIND and body_ok_by_ref.get(rec.ref, False):
+                cbody = rec.payload.get("body")
+                citations = cbody.get("crossSuiteCitations") if isinstance(cbody, dict) else None
+                if isinstance(citations, list):
+                    for entry in citations:
+                        if (
+                            isinstance(entry, dict)
+                            and type(entry.get("chain")) is str
+                            and type(entry.get("root")) is str
+                        ):
+                            findings.append(
+                                _finding(
+                                    3,
+                                    rec.ref,
+                                    "cross_suite_citation",
+                                    "incomplete",
+                                    "cross_suite_membership_unchecked",
+                                    f"chain:{entry['chain']}/{entry['root']}",
+                                )
+                            )
+
     # §7a: Any seal with a failed seal_chain finding does not count as covering records in §6.3a / §6.4a.
     for failed_seal_ref in seal_chain_failed_refs:
         seal_covered_refs.pop(failed_seal_ref, None)
 
-    # §6.3b / A6 §§3–4: Layer 2 start check, RootChangeApproval checks, and root tenures
-    start_findings, start_report_member, a5_incomplete_chain, tenures_by_key = (
-        _verify_start_stream(
-            opened_records=opened_records,
-            opened_by_ref=opened_by_ref,
-            body_ok_by_ref=body_ok_by_ref,
-            body_result_by_ref=body_result_by_ref,
-            seal_covered_refs=seal_covered_refs,
-            trusted_roots=trusted_roots,
-            trusted_chain=trusted_chain,
-            min_start_seq=min_start_seq,
-        )
+    # §6.3b / A6 §§3–4 / A12 §4: Layer 2 start check, RootChangeApproval checks, and root revisions/tenures
+    (
+        start_findings,
+        start_report_member,
+        a5_incomplete_chain,
+        tenures_by_key,
+        root_revisions,
+    ) = _verify_start_stream(
+        opened_records=opened_records,
+        opened_by_ref=opened_by_ref,
+        body_ok_by_ref=body_ok_by_ref,
+        body_result_by_ref=body_result_by_ref,
+        pub_result_by_ref=pub_result_by_ref,
+        def_authenticated_by_ref=def_authenticated_by_ref,
+        seal_covered_refs=seal_covered_refs,
+        trusted_roots=trusted_roots,
+        trusted_chain=trusted_chain,
+        min_start_seq=min_start_seq,
+        suite=active_suite,
     )
     findings.extend(start_findings)
 
-    # §6.3a & §6.3b Authority from trusted roots or pinned chain (Amendment A5 + A6 Slice 2 §4 + A7 §3)
+    # §6.3a & §6.3b Authority from trusted roots or pinned chain (Amendment A5 + A6 Slice 2 §4 + A7 §3 + A12 §4)
     a5_qualifying_seal_refs: set[str] = set()
     if trusted_roots is not None or trusted_chain is not None:
         if a5_incomplete_chain and trusted_chain is not None:
             for rec in opened_records:
-                if rec.kind_path not in A5_EXEMPT_KINDS:
+                if rec.kind_path not in _AUTH_DEF_EXEMPT_KINDS and rec.ref in core_mismatch_refs:
+                    s_ref = (
+                        rec.payload.get("schemaRef")
+                        if type(rec.payload.get("schemaRef")) is str
+                        else None
+                    )
+                    authority_ok_by_ref[rec.ref] = False
+                    findings.append(
+                        _finding(
+                            2,
+                            rec.ref,
+                            "authority",
+                            "failed",
+                            "core_definition_mismatch",
+                            s_ref,
+                        )
+                    )
+                elif (
+                    rec.kind_path not in _AUTH_DEF_EXEMPT_KINDS
+                    and body_ok_by_ref.get(rec.ref, False)
+                    and rec.all_signatures_ok
+                    and not def_authenticated_by_ref.get(rec.ref, False)
+                    and pub_result_by_ref.get(rec.ref) == "failed"
+                ):
+                    s_ref = (
+                        rec.payload.get("schemaRef")
+                        if type(rec.payload.get("schemaRef")) is str
+                        else None
+                    )
+                    authority_ok_by_ref[rec.ref] = False
+                    findings.append(
+                        _finding(
+                            2,
+                            rec.ref,
+                            "authority",
+                            "failed",
+                            "unauthenticated_definition",
+                            s_ref,
+                        )
+                    )
+                elif rec.kind_path not in A5_EXEMPT_KINDS:
                     authority_ok_by_ref[rec.ref] = False
                     findings.append(
                         _finding(
@@ -2275,9 +3255,14 @@ def verify_provenance_bundle(
                 opened_by_ref=opened_by_ref,
                 body_ok_by_ref=body_ok_by_ref,
                 body_result_by_ref=body_result_by_ref,
+                pub_result_by_ref=pub_result_by_ref,
+                def_authenticated_by_ref=def_authenticated_by_ref,
+                core_mismatch_refs=core_mismatch_refs,
                 parsed_def_by_ref=parsed_def_by_ref,
                 seal_covered_refs=seal_covered_refs,
                 tenures_by_key=tenures_by_key,
+                root_revisions=root_revisions,
+                suite=active_suite,
             )
             for af in a5_findings:
                 authority_ok_by_ref[af["subject"]] = af["result"] == "ok"
@@ -2300,10 +3285,34 @@ def verify_provenance_bundle(
             seal_covered_refs=seal_covered_refs,
             a5_qualifying_seal_refs=a5_qualifying_seal_refs,
             use_root_or_chain_trust=(trusted_roots is not None or trusted_chain is not None),
+            suite=active_suite,
         )
     )
 
-    return _build_report(findings, start_info=start_report_member)
+    definitions_report_member: list[dict[str, Any]] | None = None
+    if extension_def_pairs:
+        definitions_report_member = []
+        for kp, sref in sorted(
+            extension_def_pairs,
+            key=lambda pair: (pair[0].encode("utf-8"), pair[1].encode("utf-8")),
+        ):
+            r5e_refs = r5e_endorsed_by_pair.get((kp, sref))
+            definitions_report_member.append(
+                {
+                    "kind": kp,
+                    "r5eEndorsed": bool(r5e_refs),
+                    "r5eEndorsementRef": (
+                        min(r5e_refs, key=lambda r: r.encode("utf-8")) if r5e_refs else None
+                    ),
+                    "schemaRef": sref,
+                }
+            )
+
+    return _build_report(
+        findings,
+        start_info=start_report_member,
+        definitions_info=definitions_report_member,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2402,6 +3411,17 @@ class RootTenure:
     ended_by: tuple[Instant, str] | None
 
 
+@dataclass(frozen=True)
+class RootRevision:
+    """One authenticated root-set revision R_i = (S_i.ref, roots, threshold, admitted_at, superseded_by) (A12 §4.1.3)."""
+
+    ref: str | None
+    roots: frozenset[str]
+    threshold: int
+    admitted_at: Instant | None
+    superseded_by: tuple[Instant, str] | None
+
+
 def _has_expected_start_record_shape(rec: OpenedRecord) -> bool:
     """Ensure opened ChainStarted / Deployment / RootsChanged records carry readable A6 body fields."""
     payload = rec.payload
@@ -2483,8 +3503,13 @@ def _has_expected_approval_shape(rec: OpenedRecord) -> bool:
     )
 
 
-def _deployment_terms_valid(body: dict[str, Any], *, require_claimed_by: bool = True) -> bool:
-    """Check A6 Slice 2 §3.2 terms consistency on Deployment (row 11) and RootsChanged (row 20)."""
+def _deployment_terms_valid(
+    body: dict[str, Any],
+    *,
+    require_claimed_by: bool = True,
+    max_threshold: int | None = None,
+) -> bool:
+    """Check A6 Slice 2 §3.2 / A12 §4.1 terms consistency on Deployment (row 11) and RootsChanged (row 20)."""
     roots: list[dict[str, Any]] = body["roots"]
     root_keys = [r["key"] for r in roots]
     root_key_set = set(root_keys)
@@ -2494,6 +3519,8 @@ def _deployment_terms_valid(body: dict[str, Any], *, require_claimed_by: bool = 
         return False
     threshold: int = body["threshold"]
     if threshold < 1 or threshold > len(roots):
+        return False
+    if max_threshold is not None and threshold > max_threshold:
         return False
     if require_claimed_by and body["claimedBy"] not in root_key_set:
         return False
@@ -2519,22 +3546,49 @@ def _deployment_terms_valid(body: dict[str, Any], *, require_claimed_by: bool = 
     return True
 
 
+def _has_sufficient_pq_root_quorum(body: dict[str, Any], suite: SuiteSpec) -> bool:
+    """Check A12 §4.1 PQ root-set invariant: count(non-PQ roots, e.g., es384) < threshold."""
+    roots: list[dict[str, Any]] = body["roots"]
+    threshold: int = body["threshold"]
+    non_pq_count = 0
+    for r in roots:
+        pk_obj = r.get("publicKey")
+        pk_alg = pk_obj.get("algorithm") if isinstance(pk_obj, dict) else None
+        kid_alg = _key_id_algorithm(r.get("key"))
+        if pk_alg not in suite.pq_root_algs or kid_alg not in suite.pq_root_algs:
+            non_pq_count += 1
+    return non_pq_count < threshold
+
+
 def _is_endorsement_sealed_before_change(
     *,
     endorsement_rec: OpenedRecord,
     change_time: Instant,
     prior_root_keys: set[str],
+    prior_threshold: int,
+    prior_ref: str | None,
     opened_by_ref: dict[str, OpenedRecord],
     body_result_by_ref: dict[str, str],
+    def_authenticated_by_ref: dict[str, bool],
     auth_links_by_ref: dict[str, OpenedRecord],
     revocations_by_target: dict[str, list[OpenedRecord]],
     succ_state: _SuccessionState,
     seal_covered_refs: dict[str, set[str]],
+    suite: SuiteSpec,
 ) -> bool:
     """Check A6 Slice 2 §3.5 pre-change EpochSeal corroboration for a late-bound custodian Endorsement."""
     prior_tenures: dict[str, list[RootTenure]] = {
         rk: [RootTenure(rk, None, None)] for rk in prior_root_keys
     }
+    prior_revisions: list[RootRevision] = [
+        RootRevision(
+            ref=prior_ref,
+            roots=frozenset(prior_root_keys),
+            threshold=prior_threshold,
+            admitted_at=None,
+            superseded_by=None,
+        )
+    ]
     all_valid_links = list(auth_links_by_ref.values())
     empty_seals: dict[str, list[Instant]] = {}
 
@@ -2546,6 +3600,8 @@ def _is_endorsement_sealed_before_change(
             seal_rec is None
             or seal_rec.kind_path != EPOCH_SEAL_KIND
             or not seal_rec.all_signatures_ok
+            or body_result_by_ref.get(seal_ref) != "ok"
+            or not def_authenticated_by_ref.get(seal_ref, False)
         ):
             continue
         t_seal = parse_rfc3339_instant(seal_rec.payload.get("capturedAt"))
@@ -2571,6 +3627,8 @@ def _is_endorsement_sealed_before_change(
                 auth_links_by_ref,
                 succ_state,
                 prior_tenures,
+                root_revisions=prior_revisions,
+                suite=suite,
             )
             if full_chain is None or not all(_link_covers_record(lk, seal_rec) for lk in full_chain):
                 continue
@@ -2583,6 +3641,8 @@ def _is_endorsement_sealed_before_change(
                 succ_state,
                 prior_tenures,
                 empty_seals,
+                root_revisions=prior_revisions,
+                suite=suite,
             ):
                 return True
     return False
@@ -2597,6 +3657,8 @@ def _verify_root_change_approval(
     opened_by_ref: dict[str, OpenedRecord],
     body_ok_by_ref: dict[str, bool],
     body_result_by_ref: dict[str, str],
+    pub_result_by_ref: dict[str, str],
+    def_authenticated_by_ref: dict[str, bool],
     start_result_by_ref: dict[str, str],
     start_code_by_ref: dict[str, str],
     agent_principal_keys: set[str],
@@ -2604,6 +3666,7 @@ def _verify_root_change_approval(
     revocations_by_target: dict[str, list[OpenedRecord]],
     succ_state: _SuccessionState,
     seal_covered_refs: dict[str, set[str]],
+    suite: SuiteSpec,
 ) -> dict[str, Any]:
     """Evaluate A6 Slice 2 §3.3 Rows A1–A15 for an off-start-stream RootChangeApproval."""
     a_body_res = body_result_by_ref.get(app_rec.ref, "failed")
@@ -2615,6 +3678,14 @@ def _verify_root_change_approval(
         )
     if not _has_expected_approval_shape(app_rec):
         return _finding(2, app_rec.ref, "start", "failed", "invalid_root_change_approval", None)
+    if not def_authenticated_by_ref.get(app_rec.ref, False):
+        if pub_result_by_ref.get(app_rec.ref) == "failed":
+            return _finding(
+                2, app_rec.ref, "start", "failed", "invalid_root_change_approval", None
+            )
+        return _finding(
+            2, app_rec.ref, "start", "incomplete", "unverified_root_change_approval", None
+        )
 
     a_stream: str = app_rec.payload["stream"]
     a_seq: int = app_rec.payload["seq"]
@@ -2657,6 +3728,14 @@ def _verify_root_change_approval(
         ):
             return _finding(
                 2, app_rec.ref, "start", "failed", "approval_not_for_quorum_change", change_ref
+            )
+        if not def_authenticated_by_ref.get(r_rec.ref, False):
+            if pub_result_by_ref.get(r_rec.ref) == "failed":
+                return _finding(
+                    2, app_rec.ref, "start", "failed", "approval_not_for_quorum_change", change_ref
+                )
+            return _finding(
+                2, app_rec.ref, "start", "incomplete", "unverified_start_record", change_ref
             )
     else:
         # Row A6: R's body is incomplete
@@ -2733,6 +3812,7 @@ def _verify_root_change_approval(
     t_a = parse_rfc3339_instant(app_rec.payload["capturedAt"])
     t_r = parse_rfc3339_instant(r_rec.payload["capturedAt"])
     assert t_a is not None and t_r is not None
+    p_threshold: int = t_terms["threshold"]
 
     sealed_before_r: list[OpenedRecord] = []
     unsealed_dated_before_r: list[OpenedRecord] = []
@@ -2743,8 +3823,14 @@ def _verify_root_change_approval(
         e_body = e_rec.payload["body"]
         if "parent" in e_body:
             continue
+        if suite.enforce_r1_quorum:
+            root_signers_ok = len(e_rec.signers) >= p_threshold and all(
+                s in prior_root_keys for s in e_rec.signers
+            )
+        else:
+            root_signers_ok = e_rec.payload.get("issuer") in prior_root_keys
         if (
-            e_rec.payload.get("issuer") not in prior_root_keys
+            not root_signers_ok
             or e_body.get("subject") != a_cust_key
             or e_body.get("actsFor") != a_custodian
             or ROOT_CHANGE_APPROVAL_KIND not in e_body.get("kinds", ())
@@ -2759,11 +3845,15 @@ def _verify_root_change_approval(
         revoked_by_root = False
         for rev in revocations_by_target.get(e_rec.ref, ()):
             t_rev = parse_rfc3339_instant(rev.payload.get("capturedAt"))
-            if (
-                t_rev is not None
-                and t_rev <= t_r
-                and rev.payload.get("issuer") in prior_root_keys
-            ):
+            if t_rev is None or not (t_rev <= t_r):
+                continue
+            if suite.enforce_r1_quorum:
+                rev_entitled = len(rev.signers) >= p_threshold and all(
+                    s in prior_root_keys for s in rev.signers
+                )
+            else:
+                rev_entitled = rev.payload.get("issuer") in prior_root_keys
+            if rev_entitled:
                 revoked_by_root = True
                 break
         if revoked_by_root:
@@ -2773,12 +3863,16 @@ def _verify_root_change_approval(
             endorsement_rec=e_rec,
             change_time=t_r,
             prior_root_keys=prior_root_keys,
+            prior_threshold=p_threshold,
+            prior_ref=p_rec.ref,
             opened_by_ref=opened_by_ref,
             body_result_by_ref=body_result_by_ref,
+            def_authenticated_by_ref=def_authenticated_by_ref,
             auth_links_by_ref=auth_links_by_ref,
             revocations_by_target=revocations_by_target,
             succ_state=succ_state,
             seal_covered_refs=seal_covered_refs,
+            suite=suite,
         ):
             sealed_before_r.append(e_rec)
         else:
@@ -2836,18 +3930,83 @@ def _build_tenures_from_start_prefix(
     return result
 
 
+def _build_revisions_from_start_prefix(
+    prefix_recs: list[OpenedRecord],
+    *,
+    initial_admitted_none: bool = False,
+    pinned_roots: set[str] | None = None,
+) -> list[RootRevision]:
+    """Construct authenticated root-set revisions R_i across contiguous valid [S_2, ..., S_m] (A12 §4.1.3)."""
+    revisions: list[RootRevision] = []
+    for idx, s_i in enumerate(prefix_recs):
+        t_si = parse_rfc3339_instant(s_i.payload["capturedAt"])
+        admitted = None if (idx == 0 and initial_admitted_none) else t_si
+        si_roots = frozenset(r_entry["key"] for r_entry in s_i.payload["body"]["roots"])
+        if pinned_roots is not None:
+            si_roots = si_roots & pinned_roots
+        threshold: int = s_i.payload["body"]["threshold"]
+        superseded_by: tuple[Instant, str] | None = None
+        if idx + 1 < len(prefix_recs):
+            nxt = prefix_recs[idx + 1]
+            t_nxt = parse_rfc3339_instant(nxt.payload["capturedAt"])
+            assert t_nxt is not None
+            superseded_by = (t_nxt, nxt.ref)
+        revisions.append(
+            RootRevision(
+                ref=s_i.ref,
+                roots=si_roots,
+                threshold=threshold,
+                admitted_at=admitted,
+                superseded_by=superseded_by,
+            )
+        )
+    return revisions
+
+
+def _synthetic_revisions_for_trusted_roots(
+    trusted_root_set: set[str],
+    suite: SuiteSpec,
+) -> list[RootRevision]:
+    """Build synthetic R_0 for `--trusted-root` without a carried start stream (A12 §4.1)."""
+    allowed_roots = frozenset(
+        k
+        for k in trusted_root_set
+        if suite.key_id_re.match(k) and _key_id_algorithm(k) in suite.root_algs
+    )
+    if not allowed_roots:
+        return []
+    if not suite.enforce_pq_quorum:
+        return [RootRevision(None, allowed_roots, 1, None, None)]
+    n_non_pq = sum(1 for k in allowed_roots if _key_id_algorithm(k) not in suite.pq_root_algs)
+    if n_non_pq == len(allowed_roots):
+        return []
+    threshold = 1 if n_non_pq == 0 else n_non_pq + 1
+    if threshold > 16:
+        return []
+    return [RootRevision(None, allowed_roots, threshold, None, None)]
+
+
 def _verify_start_stream(
     *,
     opened_records: list[OpenedRecord],
     opened_by_ref: dict[str, OpenedRecord],
     body_ok_by_ref: dict[str, bool],
     body_result_by_ref: dict[str, str],
+    pub_result_by_ref: dict[str, str],
+    def_authenticated_by_ref: dict[str, bool],
     seal_covered_refs: dict[str, set[str]],
     trusted_roots: Sequence[str] | None,
     trusted_chain: str | None,
     min_start_seq: int | None,
-) -> tuple[list[dict[str, Any]], dict[str, Any] | None, bool, dict[str, list[RootTenure]]]:
-    """Run A6 Slice 1 & Slice 2 start checks, report start member, and root tenures."""
+    suite: SuiteSpec = DEFAULT_SUITE,
+) -> tuple[
+    list[dict[str, Any]],
+    dict[str, Any] | None,
+    bool,
+    dict[str, list[RootTenure]],
+    list[RootRevision],
+]:
+    """Run A6 Slice 1 & Slice 2 + A12 §4 start checks, report start member, tenures, and revisions."""
     candidate_streams: set[str] = set()
     stream_opened_count: dict[str, int] = {}
     for rec in opened_records:
@@ -2869,7 +4028,11 @@ def _verify_start_stream(
     revocations_by_target: dict[str, list[OpenedRecord]] = {}
 
     for rec in opened_records:
-        if body_ok_by_ref.get(rec.ref, False) and rec.all_signatures_ok:
+        if (
+            body_ok_by_ref.get(rec.ref, False)
+            and rec.all_signatures_ok
+            and def_authenticated_by_ref.get(rec.ref, False)
+        ):
             if rec.kind_path == PRINCIPAL_KIND:
                 pbody = rec.payload.get("body")
                 if (
@@ -2925,6 +4088,8 @@ def _verify_start_stream(
             opened_by_ref=opened_by_ref,
             body_ok_by_ref=body_ok_by_ref,
             body_result_by_ref=body_result_by_ref,
+            pub_result_by_ref=pub_result_by_ref,
+            def_authenticated_by_ref=def_authenticated_by_ref,
             start_result_by_ref=start_result_by_ref,
             start_code_by_ref=start_code_by_ref,
             agent_principal_keys=agent_principal_keys,
@@ -2932,6 +4097,7 @@ def _verify_start_stream(
             revocations_by_target=revocations_by_target,
             succ_state=succ_state,
             seal_covered_refs=seal_covered_refs,
+            suite=suite,
         )
         approval_start_findings.append(af)
         start_result_by_ref[app_rec.ref] = af["result"]
@@ -2984,12 +4150,21 @@ def _verify_start_stream(
                 f = _finding(2, rec.ref, "start", "failed", "wrong_start_position", seq_about)
             elif r_seq_int is not None and len(seq_map.get(r_seq_int, [])) >= 2:
                 f = _finding(2, rec.ref, "start", "failed", "forked_start_stream", f"seq:{r_seq_int}")
-            elif body_result_by_ref.get(rec.ref) == "failed" or rec.any_signature_failed:
+            elif (
+                body_result_by_ref.get(rec.ref) == "failed"
+                or rec.any_signature_failed
+                or rec.suite_failed
+            ):
                 f = _finding(2, rec.ref, "start", "failed", "invalid_start_record", None)
             elif body_result_by_ref.get(rec.ref) == "incomplete" or not rec.all_signatures_ok:
                 f = _finding(2, rec.ref, "start", "incomplete", "unverified_start_record", None)
             elif not _has_expected_start_record_shape(rec):
                 f = _finding(2, rec.ref, "start", "failed", "invalid_start_record", None)
+            elif not def_authenticated_by_ref.get(rec.ref, False):
+                if pub_result_by_ref.get(rec.ref) == "failed":
+                    f = _finding(2, rec.ref, "start", "failed", "invalid_start_record", None)
+                else:
+                    f = _finding(2, rec.ref, "start", "incomplete", "unverified_start_record", None)
             elif kpath == CHAIN_STARTED_KIND:
                 r_body = rec.payload["body"]
                 expected_stream = f"urn:r5e:stream:{r_body['deployment']}:start"
@@ -3006,8 +4181,15 @@ def _verify_start_stream(
                 r_body = rec.payload["body"]
                 accepts_ref: str = r_body["accepts"]
                 recs_at_1 = seq_map.get(1, [])
-                if not _deployment_terms_valid(r_body, require_claimed_by=True):
+                max_thr = 16 if suite.enforce_pq_quorum else None
+                if not _deployment_terms_valid(
+                    r_body, require_claimed_by=True, max_threshold=max_thr
+                ):
                     f = _finding(2, rec.ref, "start", "failed", "invalid_deployment_terms", None)
+                elif suite.enforce_pq_quorum and not _has_sufficient_pq_root_quorum(r_body, suite):
+                    f = _finding(
+                        2, rec.ref, "start", "failed", "insufficient_pq_root_quorum", None
+                    )
                 elif rec.payload.get("previous") != accepts_ref:
                     f = _finding(
                         2, rec.ref, "start", "failed", "accepts_is_not_chain_started", accepts_ref
@@ -3075,8 +4257,15 @@ def _verify_start_stream(
                     evaluate_approval_once(app_rec)
 
                 recs_at_prev = seq_map.get(r_seq_int - 1, [])
-                if not _deployment_terms_valid(r_body, require_claimed_by=False):
+                max_thr = 16 if suite.enforce_pq_quorum else None
+                if not _deployment_terms_valid(
+                    r_body, require_claimed_by=False, max_threshold=max_thr
+                ):
                     f = _finding(2, rec.ref, "start", "failed", "invalid_deployment_terms", None)
+                elif suite.enforce_pq_quorum and not _has_sufficient_pq_root_quorum(r_body, suite):
+                    f = _finding(
+                        2, rec.ref, "start", "failed", "insufficient_pq_root_quorum", None
+                    )
                 elif rec.payload.get("previous") != replaces_ref:
                     f = _finding(
                         2, rec.ref, "start", "failed", "replaces_is_not_prior_start", replaces_ref
@@ -3165,7 +4354,10 @@ def _verify_start_stream(
                                 quorum_count += 1
 
                         if auth_mode == "recovery" and (
-                            not isinstance(p_rec_keys, list) or r_body["signer"] not in p_rec_keys
+                            len(rec.signers) != 1
+                            or rec.signers[0] != r_body["signer"]
+                            or not isinstance(p_rec_keys, list)
+                            or r_body["signer"] not in p_rec_keys
                         ):
                             f = _finding(
                                 2,
@@ -3302,13 +4494,45 @@ def _verify_start_stream(
 
     any_stream_start_incomplete = any(f["result"] == "incomplete" for f in stream_start_findings)
 
-    # A6 Slice 2 §4.2: Construct root tenures for A5
+    # A12 §4.2 (Ruling 2): when `--trusted-chain` + `--trusted-root` are combined under cnsa2-v1,
+    # require every pinned root to be present in the established head's authenticated root set.
+    if (
+        suite.enforce_pq_quorum
+        and trusted_chain is not None
+        and trusted_root_set is not None
+        and not any_stream_start_failed
+        and not any_stream_start_incomplete
+        and len(candidate_streams) == 1
+        and contig_ok_head >= 2
+    ):
+        sole_stream = next(iter(candidate_streams))
+        head_rec = stream_seq_map[sole_stream][contig_ok_head][0]
+        head_roots = {r["key"] for r in head_rec.payload["body"]["roots"]}
+        missing_pinned = [k for k in trusted_root_set if k not in head_roots]
+        if missing_pinned:
+            lowest_missing = min(missing_pinned, key=lambda k: k.encode("utf-8"))
+            replacement = _finding(
+                2, head_rec.ref, "start", "failed", "pinned_root_not_in_chain", lowest_missing
+            )
+            stream_start_findings = [
+                replacement if (f["subject"] == head_rec.ref and f["check"] == "start") else f
+                for f in stream_start_findings
+            ]
+            start_result_by_ref[head_rec.ref] = "failed"
+            start_code_by_ref[head_rec.ref] = "pinned_root_not_in_chain"
+            start_report_member = None
+            contig_ok_head = 0
+            any_stream_start_failed = True
+
+    # A6 Slice 2 §4.2 & A12 §4.1.3: Construct root tenures & authenticated root-set revisions
     a5_incomplete_chain = False
     tenures_by_key: dict[str, list[RootTenure]] = {}
+    root_revisions: list[RootRevision] = []
 
     if trusted_chain is not None:
         if any_stream_start_failed:
             tenures_by_key = {}
+            root_revisions = []
         elif any_stream_start_incomplete:
             a5_incomplete_chain = True
         else:
@@ -3324,6 +4548,9 @@ def _verify_start_stream(
                 s_map = stream_seq_map.get(sole_stream, {})
                 prefix = [s_map[i][0] for i in range(2, contig_ok_head + 1)]
                 tenures_by_key = _build_tenures_from_start_prefix(
+                    prefix, initial_admitted_none=False
+                )
+                root_revisions = _build_revisions_from_start_prefix(
                     prefix, initial_admitted_none=False
                 )
             else:
@@ -3353,15 +4580,26 @@ def _verify_start_stream(
                         tenures_by_key[rk] = prefix_tenures[rk]
                     else:
                         tenures_by_key[rk] = [RootTenure(rk, None, None)]
+                root_revisions = _build_revisions_from_start_prefix(
+                    prefix, initial_admitted_none=True, pinned_roots=trusted_root_set
+                )
             else:
                 for rk in trusted_root_set:
                     tenures_by_key[rk] = [RootTenure(rk, None, None)]
+                root_revisions = _synthetic_revisions_for_trusted_roots(trusted_root_set, suite)
         else:
             for rk in trusted_root_set:
                 tenures_by_key[rk] = [RootTenure(rk, None, None)]
+            root_revisions = _synthetic_revisions_for_trusted_roots(trusted_root_set, suite)
 
     all_start_findings = stream_start_findings + approval_start_findings
-    return all_start_findings, start_report_member, a5_incomplete_chain, tenures_by_key
+    return (
+        all_start_findings,
+        start_report_member,
+        a5_incomplete_chain,
+        tenures_by_key,
+        root_revisions,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -3380,10 +4618,14 @@ class _SuccessionState:
         # Multi-graph of all valid Succession authority records: pred -> list of (t, ref, succ)
         all_out: dict[str, list[tuple[Instant, str, str]]] = {}
         for rec in successions:
-            body = rec.payload["body"]
-            pred: str = body["predecessor"]
-            succ: str = body["successor"]
-            t = parse_rfc3339_instant(rec.payload["capturedAt"])
+            body = rec.payload.get("body")
+            if not isinstance(body, dict):
+                continue
+            pred = body.get("predecessor")
+            succ = body.get("successor")
+            if type(pred) is not str or type(succ) is not str:
+                continue
+            t = parse_rfc3339_instant(rec.payload.get("capturedAt"))
             if t is None:
                 continue
             all_out.setdefault(pred, []).append((t, rec.ref, succ))
@@ -3672,6 +4914,107 @@ def _might_yet_be_valid_grant(
     return not (body_res == "ok" and not _is_link_shape_ok(cand))
 
 
+def _latest_revision(matching: list[RootRevision]) -> RootRevision:
+    """Return revision with latest `admitted_at` among non-empty `matching`."""
+    return max(
+        matching,
+        key=lambda rev: (1, rev.admitted_at) if rev.admitted_at is not None else (0, (0, "")),
+    )
+
+
+def _matching_quorum_revisions(
+    rec: OpenedRecord,
+    root_revisions: Sequence[RootRevision],
+) -> list[RootRevision]:
+    """Return revisions R_i satisfied by `rec` under A12 §4.1.3 (all signers ok, member of R_i, >= threshold)."""
+    if not rec.all_signatures_ok or not rec.signers:
+        return []
+    t_act = parse_rfc3339_instant(rec.payload.get("capturedAt"))
+    if t_act is None:
+        return []
+    signers = rec.signers
+    return [
+        rev
+        for rev in root_revisions
+        if (rev.admitted_at is None or t_act >= rev.admitted_at)
+        and len(signers) >= rev.threshold
+        and all(s in rev.roots for s in signers)
+    ]
+
+
+def _evaluate_root_act_revisions(
+    rec: OpenedRecord,
+    root_revisions: Sequence[RootRevision],
+    seal_times_by_ref: dict[str, list[Instant]],
+) -> tuple[str, str | None]:
+    """Evaluate a quorum-checked root act against authenticated root-set revisions R_i (A12 §4.1.3)."""
+    signers = rec.signers
+    all_roots: set[str] = set()
+    for rev in root_revisions:
+        all_roots.update(rev.roots)
+
+    if not signers or signers[0] not in all_roots:
+        return "no_standing", (signers[0] if signers else None)
+
+    member_revs = [rev for rev in root_revisions if all(s in rev.roots for s in signers)]
+    if not member_revs:
+        strays = [s for s in signers if s not in all_roots]
+        offender = (
+            min(strays, key=lambda k: k.encode("utf-8"))
+            if strays
+            else min(signers[1:], key=lambda k: k.encode("utf-8"))
+        )
+        return "no_standing", offender
+
+    t_act = parse_rfc3339_instant(rec.payload.get("capturedAt"))
+    if t_act is None:
+        return "not_covered", None
+
+    admitted_revs = [
+        rev for rev in member_revs if rev.admitted_at is None or t_act >= rev.admitted_at
+    ]
+    if not admitted_revs:
+        return "not_covered", None
+
+    quorum_revs = [
+        rev
+        for rev in admitted_revs
+        if rec.all_signatures_ok and len(signers) >= rev.threshold
+    ]
+    if not quorum_revs:
+        return "quorum_not_met", None
+
+    if any(rev.superseded_by is None for rev in quorum_revs):
+        return "ok", None
+
+    r_latest = _latest_revision(quorum_revs)
+    assert r_latest.superseded_by is not None
+    e_time, e_ref = r_latest.superseded_by
+    if any(s < e_time for s in seal_times_by_ref.get(rec.ref, ())):
+        return "ok", None
+    if t_act >= e_time:
+        return "ended", e_ref
+    return "clock_only", e_ref
+
+
+def _map_root_act_finding(
+    status: str,
+    about: str | None,
+    ok_about: str | None,
+) -> tuple[str, str, str | None]:
+    if status == "ok":
+        return "ok", "ok", ok_about
+    if status == "ended":
+        return "failed", "ended", about
+    if status == "clock_only":
+        return "incomplete", "time_rests_on_the_signer", about
+    if status == "quorum_not_met":
+        return "failed", "quorum_not_met", None
+    if status == "not_covered":
+        return "failed", "not_covered", None
+    return "failed", "no_standing", about
+
+
 def _walk_up_from_link(
     bottom_link: OpenedRecord,
     opened_by_ref: dict[str, OpenedRecord],
@@ -3681,11 +5024,13 @@ def _walk_up_from_link(
     tenures_by_key: dict[str, list[RootTenure]],
     *,
     extra_tail_ref: str | None = None,
+    root_revisions: Sequence[RootRevision] = (),
+    suite: SuiteSpec = DEFAULT_SUITE,
 ) -> tuple[list[OpenedRecord] | None, tuple[list[OpenedRecord], str] | None]:
     """Walk `parent` links upward from `bottom_link`.
 
     Returns `(full_chain, missing_parent_run)`:
-    - `full_chain`: `[L0, ..., bottom_link]` if rooted at a tenured root (`admitted_at <= L0.capturedAt`).
+    - `full_chain`: `[L0, ..., bottom_link]` if rooted at a tenured root / matching root revision.
     - `missing_parent_run`: `([Lk, ..., bottom_link], missing_ref)` if `Lk.parent` might yet be
       a valid grant (§5) and total links (plus `extra_tail_ref` if set) <= 15.
     """
@@ -3721,7 +5066,14 @@ def _walk_up_from_link(
         run_rev.append(p_link)
         curr = p_link
 
-    # Reached a link with no `parent`: check §4.1 & A6 Slice 2 §4.3.1
+    # Reached a link with no `parent`: check §4.1 & A6 Slice 2 §4.3.1 / A12 §4.1.3
+    if suite.enforce_r1_quorum:
+        if curr.kind_path == ENDORSEMENT_KIND and bool(
+            _matching_quorum_revisions(curr, root_revisions)
+        ):
+            return list(reversed(run_rev)), None
+        return None, None
+
     t_top = parse_rfc3339_instant(curr.payload["capturedAt"])
     if (
         curr.kind_path == ENDORSEMENT_KIND
@@ -3781,7 +5133,7 @@ def _revoker_active_at(
     return True
 
 
-def _is_revoker_entitled(
+def _evaluate_revocation_entitlement(
     rev_rec: OpenedRecord,
     target_link: OpenedRecord,
     opened_by_ref: dict[str, OpenedRecord],
@@ -3790,12 +5142,15 @@ def _is_revoker_entitled(
     succ_state: _SuccessionState,
     tenures_by_key: dict[str, list[RootTenure]],
     seal_times_by_ref: dict[str, list[Instant]],
-) -> tuple[bool, bool, str | None]:
-    """Return `(entitled, from_above, missing_ancestor_ref)` for `rev_rec` revoking `target_link`."""
+    *,
+    root_revisions: Sequence[RootRevision] = (),
+    suite: SuiteSpec = DEFAULT_SUITE,
+) -> tuple[bool, bool, tuple[str, str, str | None]]:
+    """Evaluate `rev_rec` revoking `target_link`: returns `(entitled, from_above, own_finding_tuple)`."""
     rev_issuer = rev_rec.payload.get("issuer")
     t_rev = parse_rfc3339_instant(rev_rec.payload.get("capturedAt"))
     if type(rev_issuer) is not str or t_rev is None:
-        return False, False, None
+        return False, False, ("failed", "no_standing", rev_issuer if type(rev_issuer) is str else None)
 
     non_root_above_keys: set[str] = set()
     if "parent" in target_link.payload["body"]:
@@ -3826,33 +5181,114 @@ def _is_revoker_entitled(
         seen.add(p_ref)
         curr = p_link
 
+    if not suite.enforce_r1_quorum:
+        reaches_deployment_root = (
+            "parent" not in curr.payload["body"]
+            and curr.kind_path == ENDORSEMENT_KIND
+            and bool(tenures_by_key.get(curr.payload["issuer"]))
+        )
+        is_active_deployment_root = (
+            bool(tenures_by_key.get(rev_issuer))
+            and _evaluate_root_act(rev_rec, tenures_by_key, seal_times_by_ref)[0] == "ok"
+        )
+        if is_active_deployment_root and reaches_deployment_root:
+            return True, True, ("ok", "ok", target_link.ref)
+
+        non_root_active = _revoker_active_at(rev_rec, succ_state, seal_times_by_ref)
+        if non_root_active:
+            if any(
+                succ_state.same_or_stands_in_for(rev_issuer, ak, t_rev)
+                for ak in non_root_above_keys
+            ):
+                return True, True, ("ok", "ok", target_link.ref)
+            target_subject = target_link.payload["body"]["subject"]
+            if succ_state.same_or_stands_in_for(rev_issuer, target_subject, t_rev):
+                return True, False, ("ok", "ok", target_link.ref)
+
+        if not is_active_deployment_root and not non_root_active:
+            return False, False, ("failed", "no_standing", rev_issuer)
+
+        if missing_ancestor_ref is not None:
+            return False, False, ("incomplete", "chain_not_carried", missing_ancestor_ref)
+        return False, False, ("failed", "no_standing", rev_issuer)
+
+    # A12 R1 Uniform Quorum & Authenticated Root-Set Revisions
     reaches_deployment_root = (
         "parent" not in curr.payload["body"]
         and curr.kind_path == ENDORSEMENT_KIND
-        and bool(tenures_by_key.get(curr.payload["issuer"]))
+        and any(
+            len(curr.signers) >= rev.threshold and all(s in rev.roots for s in curr.signers)
+            for rev in root_revisions
+        )
     )
 
-    # A6 Slice 2 §4.3.2: Deployment-root revocation across root tenures
-    is_active_deployment_root = (
-        bool(tenures_by_key.get(rev_issuer))
-        and _evaluate_root_act(rev_rec, tenures_by_key, seal_times_by_ref)[0] == "ok"
+    if len(rev_rec.signers) == 1:
+        non_root_active = (
+            _key_id_algorithm(rev_issuer) in suite.non_root_algs
+            and _revoker_active_at(rev_rec, succ_state, seal_times_by_ref)
+        )
+        if non_root_active:
+            if any(
+                succ_state.same_or_stands_in_for(rev_issuer, ak, t_rev)
+                for ak in non_root_above_keys
+            ):
+                return True, True, ("ok", "ok", target_link.ref)
+            target_subject = target_link.payload["body"]["subject"]
+            if succ_state.same_or_stands_in_for(rev_issuer, target_subject, t_rev):
+                return True, False, ("ok", "ok", target_link.ref)
+
+        r_status, r_about = _evaluate_root_act_revisions(rev_rec, root_revisions, seal_times_by_ref)
+        if reaches_deployment_root:
+            finding_tuple = _map_root_act_finding(r_status, r_about, target_link.ref)
+            return (r_status == "ok"), (r_status == "ok"), finding_tuple
+        if missing_ancestor_ref is not None:
+            if r_status == "ok" or non_root_active:
+                return False, False, ("incomplete", "chain_not_carried", missing_ancestor_ref)
+            return False, False, _map_root_act_finding(r_status, r_about, target_link.ref)
+        return False, False, ("failed", "no_standing", rev_issuer)
+
+    # len(rev_rec.signers) > 1: evaluated ONLY as direct root-signed R1 quorum
+    r_status, r_about = _evaluate_root_act_revisions(rev_rec, root_revisions, seal_times_by_ref)
+    if reaches_deployment_root:
+        finding_tuple = _map_root_act_finding(r_status, r_about, target_link.ref)
+        return (r_status == "ok"), (r_status == "ok"), finding_tuple
+    if missing_ancestor_ref is not None:
+        if r_status == "ok":
+            return False, False, ("incomplete", "chain_not_carried", missing_ancestor_ref)
+        return False, False, _map_root_act_finding(r_status, r_about, target_link.ref)
+    if r_status == "ok":
+        return False, False, ("failed", "no_standing", rev_issuer)
+    return False, False, _map_root_act_finding(r_status, r_about, target_link.ref)
+
+
+def _is_revoker_entitled(
+    rev_rec: OpenedRecord,
+    target_link: OpenedRecord,
+    opened_by_ref: dict[str, OpenedRecord],
+    body_result_by_ref: dict[str, str],
+    auth_links_by_ref: dict[str, OpenedRecord],
+    succ_state: _SuccessionState,
+    tenures_by_key: dict[str, list[RootTenure]],
+    seal_times_by_ref: dict[str, list[Instant]],
+    *,
+    root_revisions: Sequence[RootRevision] = (),
+    suite: SuiteSpec = DEFAULT_SUITE,
+) -> tuple[bool, bool, str | None]:
+    """Return `(entitled, from_above, missing_ancestor_ref)` for `rev_rec` revoking `target_link`."""
+    entitled, from_above, own_finding = _evaluate_revocation_entitlement(
+        rev_rec,
+        target_link,
+        opened_by_ref,
+        body_result_by_ref,
+        auth_links_by_ref,
+        succ_state,
+        tenures_by_key,
+        seal_times_by_ref,
+        root_revisions=root_revisions,
+        suite=suite,
     )
-    if is_active_deployment_root and reaches_deployment_root:
-        return True, True, None
-
-    # Non-root ancestor issuer or target subject self-revocation
-    non_root_active = _revoker_active_at(rev_rec, succ_state, seal_times_by_ref)
-    if non_root_active:
-        if any(succ_state.same_or_stands_in_for(rev_issuer, ak, t_rev) for ak in non_root_above_keys):
-            return True, True, None
-        target_subject = target_link.payload["body"]["subject"]
-        if succ_state.same_or_stands_in_for(rev_issuer, target_subject, t_rev):
-            return True, False, None
-
-    if not is_active_deployment_root and not non_root_active:
-        return False, False, None
-
-    return False, False, missing_ancestor_ref
+    missing_anc = own_finding[2] if own_finding[1] == "chain_not_carried" else None
+    return entitled, from_above, missing_anc
 
 
 def _chain_has_no_revocation_or_nonroot_succession(
@@ -3864,6 +5300,9 @@ def _chain_has_no_revocation_or_nonroot_succession(
     succ_state: _SuccessionState,
     tenures_by_key: dict[str, list[RootTenure]],
     empty_seals: dict[str, list[Instant]],
+    *,
+    root_revisions: Sequence[RootRevision] = (),
+    suite: SuiteSpec = DEFAULT_SUITE,
 ) -> bool:
     """Return True iff `chain` has no entitled Revocation and no non-root Succession on `chain[1:]`."""
     for link_k in chain:
@@ -3877,6 +5316,8 @@ def _chain_has_no_revocation_or_nonroot_succession(
                 succ_state,
                 tenures_by_key,
                 empty_seals,
+                root_revisions=root_revisions,
+                suite=suite,
             )
             if entitled:
                 return False
@@ -3899,8 +5340,10 @@ def _evaluate_steps_endings(
     seal_times_by_ref: dict[str, list[Instant]],
     *,
     final_step_signer: str | None = None,
+    root_revisions: Sequence[RootRevision] = (),
+    suite: SuiteSpec = DEFAULT_SUITE,
 ) -> tuple[int, str | None]:
-    """Evaluate root tenures, revocations, and non-root successions over `steps = links + [final_step]`.
+    """Evaluate root tenures/revisions, revocations, and non-root successions over `steps = links + [final_step]`.
 
     Returns:
     - `(1, None)` when every comparison precedes (or no ending touches)
@@ -3911,14 +5354,19 @@ def _evaluate_steps_endings(
     applying_refs: list[str] = []
     clock_only_refs: list[str] = []
 
-    # 0. Root tenure ending on parentless L0 (links[0], when present with no parent)
+    # 0. Root tenure / revision ending on parentless L0 (links[0], when present with no parent)
     if links and "parent" not in links[0].payload["body"]:
-        l0_status, l0_end_ref = _evaluate_root_act(links[0], tenures_by_key, seal_times_by_ref)
+        if suite.enforce_r1_quorum:
+            l0_status, l0_end_ref = _evaluate_root_act_revisions(
+                links[0], root_revisions, seal_times_by_ref
+            )
+        else:
+            l0_status, l0_end_ref = _evaluate_root_act(links[0], tenures_by_key, seal_times_by_ref)
         if l0_status == "ended" and l0_end_ref is not None:
             applying_refs.append(l0_end_ref)
         elif l0_status == "clock_only" and l0_end_ref is not None:
             clock_only_refs.append(l0_end_ref)
-        elif l0_status in ("no_tenure", "before_tenure"):
+        elif l0_status != "ok":
             applying_refs.append(links[0].ref)
 
     # 1. Revocations of Lk (0 <= k < len(links)) compared with every step after Lk: steps[k+1:]
@@ -3933,6 +5381,8 @@ def _evaluate_steps_endings(
                 succ_state,
                 tenures_by_key,
                 seal_times_by_ref,
+                root_revisions=root_revisions,
+                suite=suite,
             )
             if not entitled:
                 continue
@@ -3984,12 +5434,17 @@ def _verify_a5_authority(
     opened_by_ref: dict[str, OpenedRecord],
     body_ok_by_ref: dict[str, bool],
     body_result_by_ref: dict[str, str],
+    pub_result_by_ref: dict[str, str],
+    def_authenticated_by_ref: dict[str, bool],
+    core_mismatch_refs: set[str],
     parsed_def_by_ref: dict[str, ParsedDefinition | None],
     seal_covered_refs: dict[str, set[str]],
     tenures_by_key: dict[str, list[RootTenure]],
+    root_revisions: Sequence[RootRevision] = (),
+    suite: SuiteSpec = DEFAULT_SUITE,
 ) -> tuple[list[dict[str, Any]], set[str]]:
     """Compute VERIFY-V2 §6.3a / A5 + A6 Slice 2 §4 + A7 §3 authority findings and qualifying seals."""
-    # §1. Collect authority records (signatures all ok and body check ok)
+    # §1. Collect authority records (signatures all ok, body check ok, and definition authenticated)
     auth_links_by_ref: dict[str, OpenedRecord] = {}
     auth_successions: list[OpenedRecord] = []
     revocations_by_target: dict[str, list[OpenedRecord]] = {}
@@ -3999,6 +5454,7 @@ def _verify_a5_authority(
             rec.kind_path in (ENDORSEMENT_KIND, BADGE_KIND, SUCCESSION_KIND, REVOCATION_KIND)
             and rec.all_signatures_ok
             and body_ok_by_ref.get(rec.ref, False)
+            and def_authenticated_by_ref.get(rec.ref, False)
         ):
             if rec.kind_path in (ENDORSEMENT_KIND, BADGE_KIND):
                 # §4.7: an endorsement of oneself is ignored
@@ -4057,18 +5513,25 @@ def _verify_a5_authority(
                 auth_links_by_ref,
                 succ_state,
                 tenures_by_key,
+                root_revisions=root_revisions,
+                suite=suite,
             )
             if vouch_chain is None or not all(
                 _link_covers_record_any_window(mlk, seal_rec) for mlk in vouch_chain
             ):
                 continue
             m0 = vouch_chain[0]
-            t_m0 = parse_rfc3339_instant(m0.payload["capturedAt"])
-            if t_m0 is None:
-                continue
-            m0_matching = _tenures_for_root_act(m0.payload["issuer"], t_m0, tenures_by_key)
-            if not any(ten.ended_by is None for ten in m0_matching):
-                continue
+            if suite.enforce_r1_quorum:
+                m0_rev_matching = _matching_quorum_revisions(m0, root_revisions)
+                if not any(rev.superseded_by is None for rev in m0_rev_matching):
+                    continue
+            else:
+                t_m0 = parse_rfc3339_instant(m0.payload["capturedAt"])
+                if t_m0 is None:
+                    continue
+                m0_matching = _tenures_for_root_act(m0.payload["issuer"], t_m0, tenures_by_key)
+                if not any(ten.ended_by is None for ten in m0_matching):
+                    continue
             if _chain_has_no_revocation_or_nonroot_succession(
                 vouch_chain,
                 opened_by_ref,
@@ -4078,6 +5541,8 @@ def _verify_a5_authority(
                 succ_state,
                 tenures_by_key,
                 empty_seals,
+                root_revisions=root_revisions,
+                suite=suite,
             ):
                 return True
         return False
@@ -4086,7 +5551,13 @@ def _verify_a5_authority(
         if not covered_set:
             continue
         seal_rec = opened_by_ref.get(seal_ref)
-        if seal_rec is None or seal_rec.kind_path != EPOCH_SEAL_KIND or not seal_rec.all_signatures_ok:
+        if (
+            seal_rec is None
+            or seal_rec.kind_path != EPOCH_SEAL_KIND
+            or not seal_rec.all_signatures_ok
+            or not body_ok_by_ref.get(seal_ref, False)
+            or not def_authenticated_by_ref.get(seal_ref, False)
+        ):
             continue
         t_seal = parse_rfc3339_instant(seal_rec.payload.get("capturedAt"))
         s_issuer = seal_rec.payload.get("issuer")
@@ -4104,6 +5575,8 @@ def _verify_a5_authority(
                 auth_links_by_ref,
                 succ_state,
                 tenures_by_key,
+                root_revisions=root_revisions,
+                suite=suite,
             )
             if full_chain is None or not all(_link_covers_record(lk, seal_rec) for lk in full_chain):
                 continue
@@ -4116,42 +5589,78 @@ def _verify_a5_authority(
                 succ_state,
                 tenures_by_key,
                 empty_seals,
+                root_revisions=root_revisions,
+                suite=suite,
             ):
                 continue
             l0 = full_chain[0]
             t_l0 = parse_rfc3339_instant(l0.payload["capturedAt"])
             if t_l0 is None:
                 continue
-            l0_matching = _tenures_for_root_act(l0.payload["issuer"], t_l0, tenures_by_key)
-            if not l0_matching:
-                continue
-            if any(ten.ended_by is None for ten in l0_matching):
-                qualifies = True
-                break
-            t_latest_l0 = _latest_tenure(l0_matching)
-            assert t_latest_l0.ended_by is not None
-            if t_l0 < t_latest_l0.ended_by[0] and sealer_vouched_by_open_root(seal_rec, s_issuer):
-                qualifies = True
-                break
+            if suite.enforce_r1_quorum:
+                l0_rev_matching = _matching_quorum_revisions(l0, root_revisions)
+                if not l0_rev_matching:
+                    continue
+                if any(rev.superseded_by is None for rev in l0_rev_matching):
+                    qualifies = True
+                    break
+                r_latest_l0 = _latest_revision(l0_rev_matching)
+                assert r_latest_l0.superseded_by is not None
+                if t_l0 < r_latest_l0.superseded_by[0] and sealer_vouched_by_open_root(
+                    seal_rec, s_issuer
+                ):
+                    qualifies = True
+                    break
+            else:
+                l0_matching = _tenures_for_root_act(l0.payload["issuer"], t_l0, tenures_by_key)
+                if not l0_matching:
+                    continue
+                if any(ten.ended_by is None for ten in l0_matching):
+                    qualifies = True
+                    break
+                t_latest_l0 = _latest_tenure(l0_matching)
+                assert t_latest_l0.ended_by is not None
+                if t_l0 < t_latest_l0.ended_by[0] and sealer_vouched_by_open_root(
+                    seal_rec, s_issuer
+                ):
+                    qualifies = True
+                    break
 
         if qualifies:
             a5_qualifying_seal_refs.add(seal_ref)
             for c_ref in covered_set:
                 seal_times_by_ref.setdefault(c_ref, []).append(t_seal)
 
+    all_revision_roots: set[str] = set()
+    for rev in root_revisions:
+        all_revision_roots.update(rev.roots)
+
     def has_any_standing(signer: str | None, t_act: Instant | None, rec: OpenedRecord) -> bool:
         if type(signer) is not str:
             return False
+        if suite.enforce_r1_quorum:
+            if signer in all_revision_roots:
+                if t_act is None:
+                    return True
+                for rev in root_revisions:
+                    if signer in rev.roots and (rev.admitted_at is None or t_act >= rev.admitted_at):
+                        if rev.superseded_by is None or t_act < rev.superseded_by[0]:
+                            return True
+                        if any(s < rev.superseded_by[0] for s in seal_times_by_ref.get(rec.ref, ())):
+                            return True
+        else:
+            if t_act is None:
+                return bool(tenures_by_key.get(signer)) or any(
+                    lk.payload["body"]["subject"] == signer for lk in all_valid_links
+                )
+            if tenures_by_key.get(signer):
+                r_status, _ = _evaluate_root_act(
+                    rec, tenures_by_key, seal_times_by_ref, actor_key=signer
+                )
+                if r_status in ("ok", "clock_only"):
+                    return True
         if t_act is None:
-            return bool(tenures_by_key.get(signer)) or any(
-                lk.payload["body"]["subject"] == signer for lk in all_valid_links
-            )
-        if tenures_by_key.get(signer):
-            r_status, _ = _evaluate_root_act(
-                rec, tenures_by_key, seal_times_by_ref, actor_key=signer
-            )
-            if r_status in ("ok", "clock_only"):
-                return True
+            return any(lk.payload["body"]["subject"] == signer for lk in all_valid_links)
         for lk in all_valid_links:
             subj = lk.payload["body"]["subject"]
             if subj == signer:
@@ -4178,6 +5687,8 @@ def _verify_a5_authority(
                 auth_links_by_ref,
                 succ_state,
                 tenures_by_key,
+                root_revisions=root_revisions,
+                suite=suite,
             )
             if full_chain is not None and all(_link_covers_record(lk, rec) for lk in full_chain):
                 row_num, ending_ref = _evaluate_steps_endings(
@@ -4191,6 +5702,8 @@ def _verify_a5_authority(
                     tenures_by_key,
                     seal_times_by_ref,
                     final_step_signer=signer_key,
+                    root_revisions=root_revisions,
+                    suite=suite,
                 )
                 if row_num == 1:
                     row1_abouts.append(bottom_link.ref)
@@ -4212,6 +5725,8 @@ def _verify_a5_authority(
                         tenures_by_key,
                         seal_times_by_ref,
                         final_step_signer=signer_key,
+                        root_revisions=root_revisions,
+                        suite=suite,
                     )
                     if row_num != 4:
                         row3_abouts.append(missing_ref)
@@ -4232,11 +5747,34 @@ def _verify_a5_authority(
             return "failed", "no_standing", signer_key
         return "failed", "not_covered", None
 
-    # Pass 2 (VERIFY-V2 §6.3a–§6.3b / A5 §1 & §5 / A6 Slice 2 §2.1 & §4 / A7 §3.2):
+    # Pass 2 (VERIFY-V2 §6.3a–§6.3b / A5 §1 & §5 / A6 Slice 2 §2.1 & §4 / A7 §3.2 / A12 §4):
     # Emit one authority finding per opened record not in A5_EXEMPT_KINDS.
     out_findings: list[dict[str, Any]] = []
     for rec in opened_records:
         kpath = rec.kind_path
+        if kpath in _AUTH_DEF_EXEMPT_KINDS:
+            continue
+        if rec.ref in core_mismatch_refs:
+            s_ref = (
+                rec.payload.get("schemaRef") if type(rec.payload.get("schemaRef")) is str else None
+            )
+            out_findings.append(
+                _finding(2, rec.ref, "authority", "failed", "core_definition_mismatch", s_ref)
+            )
+            continue
+        if (
+            body_ok_by_ref.get(rec.ref, False)
+            and rec.all_signatures_ok
+            and not def_authenticated_by_ref.get(rec.ref, False)
+        ):
+            auth_res = "failed" if pub_result_by_ref.get(rec.ref) == "failed" else "incomplete"
+            s_ref = (
+                rec.payload.get("schemaRef") if type(rec.payload.get("schemaRef")) is str else None
+            )
+            out_findings.append(
+                _finding(2, rec.ref, "authority", auth_res, "unauthenticated_definition", s_ref)
+            )
+            continue
         if kpath in A5_EXEMPT_KINDS:
             continue
 
@@ -4245,7 +5783,7 @@ def _verify_a5_authority(
         raw_body = rec.payload.get("body")
         body_dict: dict[str, Any] = raw_body if isinstance(raw_body, dict) else {}
 
-        # Case 1: Revocation (5-row table in A5 §5)
+        # Case 1: Revocation (5-row table in A5 §5 + A12 R1 Uniform Quorum)
         if kpath == REVOCATION_KIND:
             target_ref = body_dict.get("target") if type(body_dict.get("target")) is str else None
             if target_ref is None:
@@ -4253,7 +5791,7 @@ def _verify_a5_authority(
                 continue
             target_auth_link = auth_links_by_ref.get(target_ref)
             if target_auth_link is not None:
-                entitled, _, missing_anc = _is_revoker_entitled(
+                _, _, (rev_res, rev_code, rev_about) = _evaluate_revocation_entitlement(
                     rec,
                     target_auth_link,
                     opened_by_ref,
@@ -4262,19 +5800,10 @@ def _verify_a5_authority(
                     succ_state,
                     tenures_by_key,
                     seal_times_by_ref,
+                    root_revisions=root_revisions,
+                    suite=suite,
                 )
-                if entitled:
-                    out_findings.append(_finding(2, rec.ref, "authority", "ok", "ok", target_ref))
-                elif missing_anc is not None:
-                    out_findings.append(
-                        _finding(
-                            2, rec.ref, "authority", "incomplete", "chain_not_carried", missing_anc
-                        )
-                    )
-                else:
-                    out_findings.append(
-                        _finding(2, rec.ref, "authority", "failed", "no_standing", issuer)
-                    )
+                out_findings.append(_finding(2, rec.ref, "authority", rev_res, rev_code, rev_about))
                 continue
 
             if _might_yet_be_valid_grant(target_ref, opened_by_ref, body_result_by_ref):
@@ -4285,7 +5814,7 @@ def _verify_a5_authority(
                 out_findings.append(_finding(2, rec.ref, "authority", "failed", "not_covered"))
             continue
 
-        # Case 2: Endorsement or Badge (A5 §5 + A6 Slice 2 §4.3.1)
+        # Case 2: Endorsement or Badge (A5 §5 + A6 Slice 2 §4.3.1 + A12 §4.1.3)
         if kpath in (ENDORSEMENT_KIND, BADGE_KIND):
             if not body_ok_by_ref.get(rec.ref, False):
                 out_findings.append(_finding(2, rec.ref, "authority", "failed", "not_covered"))
@@ -4295,7 +5824,19 @@ def _verify_a5_authority(
             if not has_parent:
                 if issuer is not None and body_dict.get("subject") == issuer:
                     out_findings.append(_finding(2, rec.ref, "authority", "failed", "not_covered"))
-                elif kpath != ENDORSEMENT_KIND or issuer is None or not tenures_by_key.get(issuer):
+                elif kpath != ENDORSEMENT_KIND or issuer is None:
+                    out_findings.append(
+                        _finding(2, rec.ref, "authority", "failed", "no_standing", issuer)
+                    )
+                elif suite.enforce_r1_quorum:
+                    r_status, r_about = _evaluate_root_act_revisions(
+                        rec, root_revisions, seal_times_by_ref
+                    )
+                    res_s, code_s, about_s = _map_root_act_finding(r_status, r_about, issuer)
+                    out_findings.append(
+                        _finding(2, rec.ref, "authority", res_s, code_s, about_s)
+                    )
+                elif not tenures_by_key.get(issuer):
                     out_findings.append(
                         _finding(2, rec.ref, "authority", "failed", "no_standing", issuer)
                     )
@@ -4348,6 +5889,8 @@ def _verify_a5_authority(
                         succ_state,
                         tenures_by_key,
                         seal_times_by_ref,
+                        root_revisions=root_revisions,
+                        suite=suite,
                     )
                     if row_num != 4:
                         out_findings.append(
@@ -4370,6 +5913,8 @@ def _verify_a5_authority(
                     succ_state,
                     tenures_by_key,
                     extra_tail_ref=rec.ref,
+                    root_revisions=root_revisions,
+                    suite=suite,
                 )
                 if full_chain is not None:
                     row_num, ending_ref = _evaluate_steps_endings(
@@ -4382,6 +5927,8 @@ def _verify_a5_authority(
                         succ_state,
                         tenures_by_key,
                         seal_times_by_ref,
+                        root_revisions=root_revisions,
+                        suite=suite,
                     )
                     if row_num == 1:
                         out_findings.append(
@@ -4417,6 +5964,8 @@ def _verify_a5_authority(
                         succ_state,
                         tenures_by_key,
                         seal_times_by_ref,
+                        root_revisions=root_revisions,
+                        suite=suite,
                     )
                     if row_num != 4:
                         out_findings.append(
@@ -4505,10 +6054,12 @@ def _hold_covers(
     """Check whether counting `RetentionHold` `hold_rec` covers `(rec, blob_ref)` per A7 §4.5."""
     if ret_stream is None or hold_rec.payload.get("stream") != ret_stream:
         return False
-    hbody = hold_rec.payload["body"]
+    hbody = hold_rec.payload.get("body")
+    if not isinstance(hbody, dict):
+        return False
     if "targets" in hbody:
         targets = hbody["targets"]
-        return blob_ref in targets or rec.ref in targets
+        return isinstance(targets, list) and (blob_ref in targets or rec.ref in targets)
     if "scope" in hbody:
         return r_scope is not None and hbody["scope"] == r_scope
     return False
@@ -4525,7 +6076,9 @@ def _disposal_covers(
     """Check whether counting `PayloadDisposition` `disp_rec` covers `(rec, blob_ref)` per A7 §4.5."""
     if ret_stream is None or disp_rec.payload.get("stream") != ret_stream:
         return False
-    dbody = disp_rec.payload["body"]
+    dbody = disp_rec.payload.get("body")
+    if not isinstance(dbody, dict):
+        return False
     if dbody.get("action") not in ("expired", "deleted"):
         return False
     if r_ts_ns is None:
@@ -4535,7 +6088,7 @@ def _disposal_covers(
         return False
     if "targets" in dbody:
         targets = dbody["targets"]
-        return blob_ref in targets or rec.ref in targets
+        return isinstance(targets, list) and (blob_ref in targets or rec.ref in targets)
     if "scope" in dbody:
         return r_scope is not None and dbody["scope"] == r_scope
     return False
@@ -4557,6 +6110,7 @@ def _verify_content_retention_and_disposition(
     seal_covered_refs: dict[str, set[str]],
     a5_qualifying_seal_refs: set[str],
     use_root_or_chain_trust: bool,
+    suite: SuiteSpec = DEFAULT_SUITE,
 ) -> list[dict[str, Any]]:
     """Evaluate VERIFY-V2 §6.4 / §6.4a (Amendment A7 §§4–5) content findings for all opened records."""
     # §4.2 Index retention records that "count" by retention stream.
@@ -4629,7 +6183,9 @@ def _verify_content_retention_and_disposition(
     # §5 Evaluate one `content` finding per distinct collected `bytes:` reference on each opened record.
     out_findings: list[dict[str, Any]] = []
     for rec in opened_records:
-        cited_bytes = _collect_record_content_refs(rec.kind_path, rec.payload.get("body"))
+        cited_bytes = _collect_record_content_refs(
+            rec.kind_path, rec.payload.get("body"), suite=suite
+        )
         if not cited_bytes:
             continue
 
@@ -4896,14 +6452,24 @@ def verify_provenance_file(
     *,
     trusted_profiles: Sequence[str] = (),
     trusted_publishers: Sequence[str] = (),
+    r5e_endorsers: Sequence[str] = (),
     trusted_roots: Sequence[str] | None = None,
     trusted_chain: str | None = None,
     min_start_seq: int | None = None,
     definitions_dir: str | Path | None = None,
     allow_incomplete: bool = False,
+    suite: str | SuiteSpec | None = None,
 ) -> tuple[bytes, int]:
     """Read a bundle file from disk, run Provenance v2 verification, return (canonical_bytes, exit_code)."""
-    _validate_reader_options(trusted_roots, trusted_chain, min_start_seq, trusted_publishers)
+    active_suite = resolve_suite(suite)
+    _validate_reader_options(
+        trusted_roots,
+        trusted_chain,
+        min_start_seq,
+        trusted_publishers,
+        r5e_endorsers,
+        suite=active_suite,
+    )
     p = Path(bundle_path)
     if not p.is_file():
         raise ProvenanceInputError(f"cannot read bundle file at {bundle_path}")
@@ -4912,15 +6478,21 @@ def verify_provenance_file(
     except OSError as exc:
         raise ProvenanceInputError(f"cannot read bundle file at {bundle_path}: {exc}") from exc
 
-    installed = load_definitions_dir(definitions_dir) if definitions_dir is not None else None
+    installed = (
+        load_definitions_dir(definitions_dir, suite=active_suite)
+        if definitions_dir is not None
+        else None
+    )
     bundle = load_bundle_json(raw)
     report = verify_provenance_bundle(
         bundle,
         trusted_profiles=trusted_profiles,
         trusted_publishers=trusted_publishers,
+        r5e_endorsers=r5e_endorsers,
         trusted_roots=trusted_roots,
         trusted_chain=trusted_chain,
         min_start_seq=min_start_seq,
         installed_definitions=installed,
+        suite=active_suite,
     )
     return canonical_json_bytes(report), report_exit_code(report, allow_incomplete=allow_incomplete)
